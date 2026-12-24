@@ -279,3 +279,89 @@ export function resolvePreferredPaymentMode(params: {
   }
   return { mode: modes[0], source: 'COMPANY_DEFAULT' };
 }
+
+function slugWords(raw: string): string[] {
+  return raw
+    .toUpperCase()
+    .replace(/[^A-Z0-9\s]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+function ensureUniqueCode(base: string, existingCodes: string[]): string {
+  const taken = new Set(existingCodes.map((c) => c.trim().toUpperCase()).filter(Boolean));
+  const cleanBase = base.trim().toUpperCase();
+  if (!taken.has(cleanBase)) return cleanBase;
+  for (let i = 2; i < 1000; i += 1) {
+    const candidate = `${cleanBase}-${String(i).padStart(2, '0')}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+  return `${cleanBase}-${Date.now().toString().slice(-4)}`;
+}
+
+export function suggestSkuFromName(name: string, existingSkus: string[] = []): string {
+  const words = slugWords(name);
+  if (words.length === 0) return '';
+  const initials =
+    words.length === 1
+      ? words[0].slice(0, 4)
+      : words
+          .slice(0, 4)
+          .map((w) => w[0])
+          .join('');
+  const taken = new Set(existingSkus.map((s) => s.trim().toUpperCase()).filter(Boolean));
+  for (let i = 1; i < 1000; i += 1) {
+    const candidate = `${initials}-${String(i).padStart(2, '0')}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+  return `${initials}-${Date.now().toString().slice(-3)}`;
+}
+
+export function suggestGroupCode(name: string, existingCodes: string[] = []): string {
+  const words = slugWords(name);
+  if (words.length === 0) return '';
+  const token = words.length === 1 ? words[0].slice(0, 6) : words.map((w) => w.slice(0, 3)).join('').slice(0, 8);
+  return ensureUniqueCode(`PG-${token}`, existingCodes);
+}
+
+export function suggestWorkerCode(
+  category: 'CUTTER' | 'PRINTING_WORKER' | 'STITCHER' | 'PACKER' | string,
+  existingCodes: string[] = []
+): string {
+  const prefixMap: Record<string, string> = {
+    CUTTER: 'CUT',
+    PRINTING_WORKER: 'PRT',
+    STITCHER: 'ST',
+    PACKER: 'PK',
+  };
+  const prefix = prefixMap[category] ?? 'W';
+  let maxNum = 0;
+  const rx = new RegExp(`^${prefix}-(\\d+)$`, 'i');
+  for (const code of existingCodes) {
+    const match = code.trim().match(rx);
+    if (match) {
+      maxNum = Math.max(maxNum, Number(match[1]));
+    }
+  }
+  return ensureUniqueCode(`${prefix}-${String(maxNum + 1).padStart(2, '0')}`, existingCodes);
+}
+
+export function suggestReasonCode(
+  reasonType: 'ALTERATION' | 'DEFECT' | 'HOLD_RELEASE' | 'ADJUSTMENT' | string,
+  name: string,
+  existingCodes: string[] = []
+): string {
+  const prefixMap: Record<string, string> = {
+    ALTERATION: 'ALT',
+    DEFECT: 'DEF',
+    HOLD_RELEASE: 'HLD',
+    ADJUSTMENT: 'ADJ',
+  };
+  const prefix = prefixMap[reasonType] ?? 'RSN';
+  const words = slugWords(name);
+  if (words.length === 0) return `${prefix}-`;
+  const token = words.length === 1 ? words[0].slice(0, 6) : words.slice(0, 2).map((w) => w.slice(0, 3)).join('');
+  return ensureUniqueCode(`${prefix}-${token}`, existingCodes);
+}
+

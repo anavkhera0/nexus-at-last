@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Modal } from '../ui/Modal';
 import { useNexusStore } from '../../hooks/useNexusStore';
 import { apiRequest } from '../../lib/api';
+import { suggestCompanyShortCode } from '../../lib/smartErp';
 import { isValidShortCode, normalizeShortCode } from '../../lib/validation';
 import type { NexusSessionContext } from '../../types';
 
@@ -13,6 +14,7 @@ export function CreateCompanyWizard() {
   const [step, setStep] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [shortCodeTouched, setShortCodeTouched] = useState(false);
 
   const [form, setForm] = useState({
     legal_name: '',
@@ -34,6 +36,12 @@ export function CreateCompanyWizard() {
     max_advance_recovery_pct: 50,
     payment_modes: ['Cash', 'Bank', 'UPI'],
   });
+
+  useEffect(() => {
+    if (session?.active_company?.company_id && !form.copy_source_company_id) {
+      setForm((prev) => ({ ...prev, copy_source_company_id: session.active_company!.company_id }));
+    }
+  }, [session?.active_company?.company_id, form.copy_source_company_id]);
 
   if (!session) return null;
 
@@ -137,8 +145,13 @@ export function CreateCompanyWizard() {
                 className={fieldCls}
                 value={form.display_name}
                 onChange={(e) => {
-                  set('display_name', e.target.value);
-                  if (!form.legal_name) set('legal_name', e.target.value);
+                  const val = e.target.value;
+                  setForm((prev) => ({
+                    ...prev,
+                    display_name: val,
+                    legal_name: prev.legal_name ? prev.legal_name : val,
+                    short_code: shortCodeTouched ? prev.short_code : suggestCompanyShortCode(val),
+                  }));
                 }}
                 placeholder="e.g. Arya Garments"
               />
@@ -159,7 +172,10 @@ export function CreateCompanyWizard() {
                 id="cw-code"
                 className={`${fieldCls} font-mono`}
                 value={form.short_code}
-                onChange={(e) => set('short_code', normalizeShortCode(e.target.value))}
+                onChange={(e) => {
+                  setShortCodeTouched(true);
+                  set('short_code', normalizeShortCode(e.target.value));
+                }}
                 placeholder="e.g. ARYA"
               />
             </div>

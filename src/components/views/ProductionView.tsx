@@ -1,7 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Layers, RotateCcw, Search } from 'lucide-react';
 import { useNexusStore } from '../../hooks/useNexusStore';
-import { ApiError, apiRequest } from '../../lib/api';
+import { ApiError, apiRequest, getCachedApi } from '../../lib/api';
 import {
   computeProportionalStitcherSplits,
   computeRemainingStageQty,
@@ -100,13 +100,21 @@ function makeIdempKey(): string {
 
 export function ProductionView() {
   const { session, companyEpoch, notify, setActiveView, navigateTo, navigationTarget, clearNavigationTarget } = useNexusStore();
-  const [lots, setLots] = useState<LotRow[]>([]);
-  const [workers, setWorkers] = useState<WorkerRow[]>([]);
-  const [reasons, setReasons] = useState<ReasonMaster[]>([]);
-  const [penaltyRules, setPenaltyRules] = useState<DefectPenaltyRule[]>([]);
+  const [lots, setLots] = useState<LotRow[]>(
+    () => getCachedApi<{ lots: LotRow[] }>('/lots')?.lots ?? []
+  );
+  const [workers, setWorkers] = useState<WorkerRow[]>(
+    () => getCachedApi<{ workers: WorkerRow[] }>('/workers')?.workers ?? []
+  );
+  const [reasons, setReasons] = useState<ReasonMaster[]>(() =>
+    (getCachedApi<{ reasons: ReasonMaster[] }>('/reasons')?.reasons ?? []).filter((r) => r.active === 1)
+  );
+  const [penaltyRules, setPenaltyRules] = useState<DefectPenaltyRule[]>(() =>
+    (getCachedApi<{ rules: DefectPenaltyRule[] }>('/defect-penalty-rules')?.rules ?? []).filter((r) => r.active === 1)
+  );
   const [lotStitchers, setLotStitchers] = useState<LotStitcherRow[]>([]);
 
-  const [lotId, setLotId] = useState('');
+  const [lotId, setLotId] = useState(() => getCachedApi<{ lots: LotRow[] }>('/lots')?.lots?.[0]?.lot_id ?? '');
   const [stage, setStage] = useState<ProductionStage>('STITCHING');
   const [workerId, setWorkerId] = useState('');
   const [sizeCode, setSizeCode] = useState('ALL');
@@ -137,6 +145,7 @@ export function ProductionView() {
 
   // History filter
   const [historySearch, setHistorySearch] = useState('');
+  const deferredHistorySearch = useDeferredValue(historySearch);
   const [historyStageFilter, setHistoryStageFilter] = useState('ALL');
   const [historyStatusFilter, setHistoryStatusFilter] = useState('ALL');
 
@@ -476,7 +485,7 @@ export function ProductionView() {
   const defReasons = reasons.filter((r) => r.reason_type === 'DEFECT');
 
   const filteredHistory = useMemo(() => {
-    const q = historySearch.trim().toLowerCase();
+    const q = deferredHistorySearch.trim().toLowerCase();
     return lots.flatMap((l) =>
       l.assignments
         .filter((a) => {
@@ -492,7 +501,7 @@ export function ProductionView() {
         })
         .map((a) => ({ lot: l, assignment: a }))
     );
-  }, [lots, historySearch, historyStageFilter, historyStatusFilter]);
+  }, [lots, deferredHistorySearch, historyStageFilter, historyStatusFilter]);
 
   const fieldCls =
     'w-full h-9 px-3 bg-[#0e1116] border border-[#262d38] rounded text-xs text-[#e6edf3] focus:outline-none focus:border-[#3b82f6]';
@@ -666,8 +675,12 @@ export function ProductionView() {
             </div>
             <div className="h-1.5 w-full bg-[#1b2029] rounded overflow-hidden">
               <div
-                className={`h-full transition-all ${exceedsStageCapacity ? 'bg-red-500' : 'bg-[#3b82f6]'}`}
-                style={{ width: `${Math.min(100, lotPlannedQty > 0 ? Math.round((loggedStageQty / lotPlannedQty) * 100) : 0)}%` }}
+                className={`h-full w-full origin-left transition-transform duration-150 ease-out will-change-transform ${
+                  exceedsStageCapacity ? 'bg-red-500' : 'bg-[#3b82f6]'
+                }`}
+                style={{
+                  transform: `scaleX(${Math.min(1, lotPlannedQty > 0 ? loggedStageQty / lotPlannedQty : 0)})`,
+                }}
               />
             </div>
           </div>
@@ -1028,7 +1041,7 @@ export function ProductionView() {
             {filteredHistory.map(({ lot: l, assignment: a }) => {
               const isReversed = a.status === 'REVERSED';
               return (
-                <tr key={a.assignment_id} className={`hover:bg-[#1b2029]/60 ${isReversed ? 'opacity-60' : ''}`}>
+                <tr key={a.assignment_id} className={`perf-row hover:bg-[#1b2029]/60 ${isReversed ? 'opacity-60' : ''}`}>
                   <td className="px-4 py-2.5 font-mono">
                     <button
                       type="button"

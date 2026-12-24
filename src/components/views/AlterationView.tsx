@@ -1,7 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react';
 import { Search } from 'lucide-react';
 import { useNexusStore } from '../../hooks/useNexusStore';
-import { apiRequest } from '../../lib/api';
+import { apiRequest, getCachedApi } from '../../lib/api';
 import { formatCurrency, formatDate, formatNumber, stageLabel } from '../../lib/validation';
 import type { ReasonMaster } from '../../types';
 import { CalcNumberInput } from '../ui/CalcNumberInput';
@@ -14,6 +14,7 @@ interface Alteration {
   product_name: string;
   size_code: string;
   packer_name: string;
+  original_stitcher_id?: string | null;
   original_stitcher_name: string | null;
   alteration_worker_name: string | null;
   source_balance_id?: string | null;
@@ -70,17 +71,28 @@ function rateBasisShort(basis?: string): string {
 export function AlterationView() {
   const { session, companyEpoch, notify, navigateTo, navigationTarget, clearNavigationTarget } = useNexusStore();
   const [tab, setTab] = useState<'alterations' | 'defects'>('alterations');
-  const [alterations, setAlterations] = useState<Alteration[]>([]);
-  const [defects, setDefects] = useState<DefectRow[]>([]);
-  const [workers, setWorkers] = useState<WorkerRow[]>([]);
-  const [balances, setBalances] = useState<BalanceRow[]>([]);
-  const [reasons, setReasons] = useState<ReasonMaster[]>([]);
+  const [alterations, setAlterations] = useState<Alteration[]>(
+    () => getCachedApi<{ alterations: Alteration[] }>('/alterations')?.alterations ?? []
+  );
+  const [defects, setDefects] = useState<DefectRow[]>(
+    () => getCachedApi<{ defects: DefectRow[] }>('/defects')?.defects ?? []
+  );
+  const [workers, setWorkers] = useState<WorkerRow[]>(
+    () => getCachedApi<{ workers: WorkerRow[] }>('/workers')?.workers ?? []
+  );
+  const [balances, setBalances] = useState<BalanceRow[]>(() =>
+    (getCachedApi<{ balances: BalanceRow[] }>('/packer-balances')?.balances ?? []).filter((b) => b.outstanding_qty > 0)
+  );
+  const [reasons, setReasons] = useState<ReasonMaster[]>(() =>
+    (getCachedApi<{ reasons: ReasonMaster[] }>('/reasons')?.reasons ?? []).filter((r) => r.active === 1 && r.reason_type === 'ALTERATION')
+  );
 
   const [selectedWorker, setSelectedWorker] = useState<Record<string, string>>({});
   const [form, setForm] = useState({ source_balance_id: '', qty: 2, reason: '' });
 
   // Filters
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
   const [statusFilter, setStatusFilter] = useState('ALL');
 
   // Partial Return modal
@@ -133,7 +145,7 @@ export function AlterationView() {
   );
 
   const filteredAlterations = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return alterations.filter((a) => {
       if (statusFilter !== 'ALL' && a.status !== statusFilter) return false;
       if (!q) return true;
@@ -145,10 +157,10 @@ export function AlterationView() {
         a.reason.toLowerCase().includes(q)
       );
     });
-  }, [alterations, search, statusFilter]);
+  }, [alterations, deferredSearch, statusFilter]);
 
   const filteredDefects = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return defects.filter((d) => {
       if (statusFilter !== 'ALL' && d.attribution_status !== statusFilter && d.status !== statusFilter) return false;
       if (!q) return true;
@@ -159,7 +171,7 @@ export function AlterationView() {
         d.defect_type.toLowerCase().includes(q)
       );
     });
-  }, [defects, search, statusFilter]);
+  }, [defects, deferredSearch, statusFilter]);
 
   const createAlt = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -177,14 +189,18 @@ export function AlterationView() {
     }
   };
 
-  const assign = async (alterationId: string) => {
-    const wid = selectedWorker[alterationId];
+  const assign = async (alteration: Alteration) => {
+    const fallbackId =
+      alteration.original_stitcher_id && stitchers.some((s) => s.worker_id === alteration.original_stitcher_id)
+        ? alteration.original_stitcher_id
+        : '';
+    const wid = selectedWorker[alteration.alteration_id] ?? fallbackId;
     if (!wid) {
       notify('error', 'Select a Stitching worker before assigning.');
       return;
     }
     try {
-      await apiRequest(`/alterations/${alterationId}/assign`, { method: 'POST', body: { alteration_worker_id: wid } });
+      await apiRequest(`/alterations/${alteration.alteration_id}/assign`, { method: 'POST', body: { alteration_worker_id: wid } });
       notify('success', 'Assigned eligible Stitching worker to alteration.');
       await load();
     } catch (err) {
@@ -370,9 +386,14 @@ export function AlterationView() {
                 {filteredAlterations.map((a) => {
                   const returned = a.returned_qty ?? 0;
                   const remaining = a.remaining_qty ?? Math.max(0, a.qty - returned);
-                  const chosenStitcher = selectedWorker[a.alteration_id] || '';
+                  const suggestedOrigId =
+                    a.original_stitcher_id && stitchers.some((s) => s.worker_id === a.original_stitcher_id)
+                      ? a.original_stitcher_id
+                      : '';
+                  const chosenStitcher = selectedWorker[a.alteration_id] ?? suggestedOrigId;
+                  const isSuggestedOrig = Boolean(suggestedOrigId && chosenStitcher === suggestedOrigId && !selectedWorker[a.alteration_id]);
                   return (
-                    <tr key={a.alteration_id} className="hover:bg-[#1b2029]/60">
+                    <tr key={a.alteration_id} className="perf-row hover:bg-[#1b2029]/60">
                       <td className="px-4 py-3 font-mono">
                         <button
                           type="button"
@@ -410,12 +431,13 @@ export function AlterationView() {
                               value={chosenStitcher}
                               onChange={(wid) => setSelectedWorker({ ...selectedWorker, [a.alteration_id]: wid })}
                               clearable={false}
+                              hintText={isSuggestedOrig ? 'Orig. stitcher suggested · Editable' : null}
                               placeholder="Select stitcher..."
                               options={stitchers.map((w) => ({
                                 value: w.worker_id,
                                 label: w.name,
                                 code: w.code,
-                                meta: 'Stitcher',
+                                meta: w.worker_id === a.original_stitcher_id ? 'Orig. Stitcher' : 'Stitcher',
                               }))}
                             />
                           </div>
@@ -434,7 +456,7 @@ export function AlterationView() {
                           <button
                             type="button"
                             disabled={!chosenStitcher}
-                            onClick={() => void assign(a.alteration_id)}
+                            onClick={() => void assign(a)}
                             className="px-3 py-1.5 text-[11px] font-medium text-white bg-[#2563eb] hover:bg-[#1d4ed8] disabled:opacity-50 rounded whitespace-nowrap"
                           >
                             Assign Stitcher
@@ -490,7 +512,7 @@ export function AlterationView() {
               </thead>
               <tbody className="divide-y divide-[#262d38]">
                 {filteredDefects.map((d) => (
-                  <tr key={d.defect_id} className="hover:bg-[#1b2029]/60">
+                  <tr key={d.defect_id} className="perf-row hover:bg-[#1b2029]/60">
                     <td className="px-4 py-2.5 font-mono text-[#9aa5b4]">{formatDate(d.created_at)}</td>
                     <td className="px-4 py-2.5">
                       <button

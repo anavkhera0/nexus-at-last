@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Download, Monitor, Moon, Plus, Sun, Trash2, Upload } from 'lucide-react';
 import { useNexusStore } from '../../hooks/useNexusStore';
 import { useTheme } from '../../hooks/useTheme';
-import { apiDownloadFile, apiRequest } from '../../lib/api';
+import { apiDownloadFile, apiRequest, getCachedApi } from '../../lib/api';
 import { categoryLabel, formatDate, stageLabel } from '../../lib/validation';
 import type { GlobalUser, NexusSessionContext, ProductionStage, WorkerCategory } from '../../types';
 import { CalcNumberInput } from '../ui/CalcNumberInput';
@@ -35,7 +35,7 @@ interface BackupRow {
 }
 
 export function SettingsView() {
-  const { session, companyEpoch, notify, setHasUnsavedChanges, onCompanyCreated, setArchivedModalOpen } = useNexusStore();
+  const { session, companyEpoch, notify, hasUnsavedChanges, setHasUnsavedChanges, onCompanyCreated, setArchivedModalOpen } = useNexusStore();
   const { themeMode, effectiveTheme, setThemeMode } = useTheme();
   const [tab, setTab] = useState<SettingsTab>('general');
 
@@ -82,8 +82,12 @@ export function SettingsView() {
   });
   const [simResult, setSimResult] = useState<{ perPieceHoldEnabled: boolean; perLotHoldEnabled: boolean; matchedScope: string } | null>(null);
 
-  const [products, setProducts] = useState<Array<{ product_id: string; name: string }>>([]);
-  const [workers, setWorkers] = useState<Array<{ worker_id: string; name: string; primary_category: WorkerCategory }>>([]);
+  const [products, setProducts] = useState<Array<{ product_id: string; name: string }>>(
+    () => getCachedApi<{ products: Array<{ product_id: string; name: string }> }>('/products')?.products ?? []
+  );
+  const [workers, setWorkers] = useState<Array<{ worker_id: string; name: string; primary_category: WorkerCategory }>>(
+    () => getCachedApi<{ workers: Array<{ worker_id: string; name: string; primary_category: WorkerCategory }> }>('/workers')?.workers ?? []
+  );
 
   // Users
   const [members, setMembers] = useState<MemberRow[]>([]);
@@ -100,6 +104,7 @@ export function SettingsView() {
   const [passphrase, setPassphrase] = useState('');
   const [auditRows, setAuditRows] = useState<Array<Record<string, unknown>>>([]);
   const [securityEvents, setSecurityEvents] = useState<Array<Record<string, unknown>>>([]);
+  const [auditQuery, setAuditQuery] = useState('');
   const [editingOverride, setEditingOverride] = useState<{
     override_id: string;
     scope_label: string;
@@ -113,45 +118,49 @@ export function SettingsView() {
   } | null>(null);
 
   const load = useCallback(async () => {
-    const [hRes, pRes, wRes, mRes, uRes, profRes, bRes] = await Promise.all([
-      apiRequest<{ settings: typeof cfg; overrides: typeof overrides }>('/settings/holds'),
-      apiRequest<{ products: Array<{ product_id: string; name: string }> }>('/products'),
-      apiRequest<{ workers: Array<{ worker_id: string; name: string; primary_category: WorkerCategory }> }>('/workers'),
-      apiRequest<{ members: MemberRow[] }>('/company/members'),
-      apiRequest<{ users: GlobalUser[] }>('/installation/users'),
-      apiRequest<{ profile: typeof profile }>('/company/profile'),
-      apiRequest<{ company_backups: BackupRow[]; all_backups: BackupRow[] }>('/backups'),
-    ]);
-    setCfg({ ...hRes.settings, reevaluate_open_lots: true });
-    setOverrides(hRes.overrides);
-    setProducts(pRes.products);
-    setWorkers(wRes.workers);
-    if (!newOverride.scope_id && pRes.products.length) {
-      setNewOverride((o) => ({ ...o, scope_id: pRes.products[0].product_id, scope_label: pRes.products[0].name }));
-    }
-    setMembers(mRes.members);
-    setGlobalUsers(uRes.users);
-    if (!addExisting.global_user_id && uRes.users.length) {
-      setAddExisting((a) => ({ ...a, global_user_id: uRes.users[0].global_user_id }));
-    }
-    setProfile({
-      legal_name: profRes.profile.legal_name || '',
-      display_name: profRes.profile.display_name || '',
-      phone: profRes.profile.phone || '',
-      email: profRes.profile.email || '',
-      city: profRes.profile.city || '',
-      state: profRes.profile.state || '',
-      address: profRes.profile.address || '',
-    });
-    setCompanyBackups(bRes.company_backups);
-    setAllBackups(bRes.all_backups);
+    try {
+      const [hRes, pRes, wRes, mRes, uRes, profRes, bRes] = await Promise.all([
+        apiRequest<{ settings: typeof cfg; overrides: typeof overrides }>('/settings/holds'),
+        apiRequest<{ products: Array<{ product_id: string; name: string }> }>('/products'),
+        apiRequest<{ workers: Array<{ worker_id: string; name: string; primary_category: WorkerCategory }> }>('/workers'),
+        apiRequest<{ members: MemberRow[] }>('/company/members'),
+        apiRequest<{ users: GlobalUser[] }>('/installation/users'),
+        apiRequest<{ profile: typeof profile }>('/company/profile'),
+        apiRequest<{ company_backups: BackupRow[]; all_backups: BackupRow[] }>('/backups'),
+      ]);
+      setCfg({ ...hRes.settings, reevaluate_open_lots: true });
+      setOverrides(hRes.overrides);
+      setProducts(pRes.products);
+      setWorkers(wRes.workers);
+      if (!newOverride.scope_id && pRes.products.length) {
+        setNewOverride((o) => ({ ...o, scope_id: pRes.products[0].product_id, scope_label: pRes.products[0].name }));
+      }
+      setMembers(mRes.members);
+      setGlobalUsers(uRes.users);
+      if (!addExisting.global_user_id && uRes.users.length) {
+        setAddExisting((a) => ({ ...a, global_user_id: uRes.users[0].global_user_id }));
+      }
+      setProfile({
+        legal_name: profRes.profile.legal_name || '',
+        display_name: profRes.profile.display_name || '',
+        phone: profRes.profile.phone || '',
+        email: profRes.profile.email || '',
+        city: profRes.profile.city || '',
+        state: profRes.profile.state || '',
+        address: profRes.profile.address || '',
+      });
+      setCompanyBackups(bRes.company_backups);
+      setAllBackups(bRes.all_backups);
 
-    if (session?.active_company?.permissions.viewAudit) {
-      const aRes = await apiRequest<{ company_audit: Array<Record<string, unknown>>; security_events: Array<Record<string, unknown>> }>('/audit');
-      setAuditRows(aRes.company_audit);
-      setSecurityEvents(aRes.security_events);
+      if (session?.active_company?.permissions.viewAudit) {
+        const aRes = await apiRequest<{ company_audit: Array<Record<string, unknown>>; security_events: Array<Record<string, unknown>> }>('/audit');
+        setAuditRows(aRes.company_audit);
+        setSecurityEvents(aRes.security_events);
+      }
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to load settings');
     }
-  }, [session?.active_company?.permissions.viewAudit, addExisting.global_user_id, newOverride.scope_id]);
+  }, [session?.active_company?.permissions.viewAudit, addExisting.global_user_id, newOverride.scope_id, notify]);
 
   useEffect(() => {
     void load();
@@ -373,6 +382,23 @@ export function SettingsView() {
           ))}
         </div>
       </div>
+
+      {hasUnsavedChanges && (
+        <div className="px-4 py-2.5 bg-amber-500/10 border border-amber-500/30 rounded-md flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="text-amber-300 font-medium">You have unsaved settings changes. Save on the active tab or discard to reload server defaults.</span>
+          <button
+            type="button"
+            onClick={() => {
+              setHasUnsavedChanges(false);
+              void load();
+              notify('info', 'Reverted unsaved settings changes.');
+            }}
+            className="h-7 px-2.5 text-[11px] font-medium text-[#e6edf3] bg-[#1b2029] hover:bg-[#222834] border border-[#262d38] rounded"
+          >
+            Discard Changes
+          </button>
+        </div>
+      )}
 
       {/* TAB 1: GENERAL & APPEARANCE */}
       {tab === 'general' && (
@@ -1215,36 +1241,75 @@ export function SettingsView() {
             </table>
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <div className="border border-[#262d38] rounded-md bg-[#151921] overflow-hidden">
-              <div className="px-4 py-2.5 border-b border-[#262d38] text-xs font-medium">Company Audit Log</div>
-              <div className="max-h-72 overflow-y-auto divide-y divide-[#262d38] text-xs">
-                {auditRows.map((a) => (
-                  <div key={String(a.audit_id)} className="px-4 py-2.5">
-                    <div className="flex justify-between gap-2">
-                      <span className="font-mono text-[#e6edf3]">{String(a.action)}</span>
-                      <span className="text-[11px] text-[#6b7685] font-mono">{formatDate(String(a.created_at))}</span>
-                    </div>
-                    <div className="mt-0.5 text-[11px] text-[#9aa5b4]">
-                      {String(a.entity_type)} · {String(a.entity_id)}
-                    </div>
-                  </div>
-                ))}
-              </div>
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <input
+                type="search"
+                value={auditQuery}
+                onChange={(e) => setAuditQuery(e.target.value)}
+                placeholder="Filter audit actions, entities, or security events..."
+                aria-label="Filter audit logs"
+                className="w-full sm:w-80 h-8 px-3 bg-[#0e1116] border border-[#262d38] rounded text-xs text-[#e6edf3] placeholder-[#6b7685] focus:outline-none focus:border-[#3b82f6]"
+              />
+              {auditQuery && (
+                <button
+                  type="button"
+                  onClick={() => setAuditQuery('')}
+                  className="text-xs text-[#93c5fd] hover:underline"
+                >
+                  Clear filter
+                </button>
+              )}
             </div>
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="border border-[#262d38] rounded-md bg-[#151921] overflow-hidden">
+                <div className="px-4 py-2.5 border-b border-[#262d38] text-xs font-medium">Company Audit Log</div>
+                <div className="max-h-72 overflow-y-auto divide-y divide-[#262d38] text-xs">
+                  {auditRows
+                    .filter((a) => {
+                      const q = auditQuery.trim().toLowerCase();
+                      if (!q) return true;
+                      return `${a.action ?? ''} ${a.entity_type ?? ''} ${a.entity_id ?? ''}`.toLowerCase().includes(q);
+                    })
+                    .map((a) => (
+                      <div key={String(a.audit_id)} className="px-4 py-2.5 perf-row">
+                        <div className="flex justify-between gap-2">
+                          <span className="font-mono text-[#e6edf3]">{String(a.action)}</span>
+                          <span className="text-[11px] text-[#6b7685] font-mono">{formatDate(String(a.created_at))}</span>
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-[#9aa5b4]">
+                          {String(a.entity_type)} · {String(a.entity_id)}
+                        </div>
+                      </div>
+                    ))}
+                  {auditRows.length === 0 && (
+                    <div className="px-4 py-6 text-center text-[#9aa5b4]">No audit entries recorded yet.</div>
+                  )}
+                </div>
+              </div>
 
-            <div className="border border-[#262d38] rounded-md bg-[#151921] overflow-hidden">
-              <div className="px-4 py-2.5 border-b border-[#262d38] text-xs font-medium">Installation Security Events</div>
-              <div className="max-h-72 overflow-y-auto divide-y divide-[#262d38] text-xs">
-                {securityEvents.map((e) => (
-                  <div key={String(e.event_id)} className="px-4 py-2.5">
-                    <div className="flex justify-between gap-2">
-                      <span className="font-mono text-[#e6edf3]">{String(e.event_type)}</span>
-                      <span className={`font-mono text-[11px] ${e.outcome === 'DENIED' ? 'text-red-300' : 'text-[#9aa5b4]'}`}>{String(e.outcome)}</span>
-                    </div>
-                    <div className="mt-0.5 text-[11px] text-[#9aa5b4]">{String(e.message)}</div>
-                  </div>
-                ))}
+              <div className="border border-[#262d38] rounded-md bg-[#151921] overflow-hidden">
+                <div className="px-4 py-2.5 border-b border-[#262d38] text-xs font-medium">Installation Security Events</div>
+                <div className="max-h-72 overflow-y-auto divide-y divide-[#262d38] text-xs">
+                  {securityEvents
+                    .filter((e) => {
+                      const q = auditQuery.trim().toLowerCase();
+                      if (!q) return true;
+                      return `${e.event_type ?? ''} ${e.outcome ?? ''} ${e.message ?? ''}`.toLowerCase().includes(q);
+                    })
+                    .map((e) => (
+                      <div key={String(e.event_id)} className="px-4 py-2.5 perf-row">
+                        <div className="flex justify-between gap-2">
+                          <span className="font-mono text-[#e6edf3]">{String(e.event_type)}</span>
+                          <span className={`font-mono text-[11px] ${e.outcome === 'DENIED' ? 'text-red-300' : 'text-[#9aa5b4]'}`}>{String(e.outcome)}</span>
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-[#9aa5b4]">{String(e.message)}</div>
+                      </div>
+                    ))}
+                  {securityEvents.length === 0 && (
+                    <div className="px-4 py-6 text-center text-[#9aa5b4]">No security events recorded yet.</div>
+                  )}
+                </div>
               </div>
             </div>
           </div>

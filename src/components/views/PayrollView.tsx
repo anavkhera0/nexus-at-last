@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, RotateCcw, Users } from 'lucide-react';
 import { useNexusStore } from '../../hooks/useNexusStore';
-import { apiRequest } from '../../lib/api';
+import { apiRequest, getCachedApi } from '../../lib/api';
 import { computePayrollSuggestions, resolvePreferredPaymentMode } from '../../lib/autofill';
 import { categoryLabel, formatCurrency, formatDate, stageLabel } from '../../lib/validation';
 import { CalcNumberInput } from '../ui/CalcNumberInput';
@@ -69,13 +69,28 @@ function makeIdempKey(): string {
 export function PayrollView() {
   const { session, companyEpoch, notify, navigateTo, navigationTarget, clearNavigationTarget } = useNexusStore();
   const [mode, setMode] = useState<'single' | 'bulk'>('single');
-  const [workers, setWorkers] = useState<WorkerRow[]>([]);
-  const [payments, setPayments] = useState<PaymentRow[]>([]);
-  const [advances, setAdvances] = useState<AdvanceRow[]>([]);
+  const [workers, setWorkers] = useState<WorkerRow[]>(
+    () => getCachedApi<{ workers: WorkerRow[] }>('/workers')?.workers ?? []
+  );
+  const [payments, setPayments] = useState<PaymentRow[]>(
+    () => getCachedApi<{ payments: PaymentRow[] }>('/payments')?.payments ?? []
+  );
+  const [advances, setAdvances] = useState<AdvanceRow[]>(
+    () => getCachedApi<{ advances: AdvanceRow[] }>('/advances')?.advances ?? []
+  );
 
-  const [paymentModes, setPaymentModes] = useState<string[]>(['Cash', 'Bank', 'UPI']);
-  const [maxRecoveryPct, setMaxRecoveryPct] = useState(50);
-  const [allowPartialPayments, setAllowPartialPayments] = useState(true);
+  const [paymentModes, setPaymentModes] = useState<string[]>(() => {
+    const cached = getCachedApi<{ settings: { payment_modes?: string[] } }>('/settings/holds');
+    return cached?.settings?.payment_modes?.length ? cached.settings.payment_modes : ['Cash', 'Bank', 'UPI'];
+  });
+  const [maxRecoveryPct, setMaxRecoveryPct] = useState(() => {
+    const cached = getCachedApi<{ settings: { max_advance_recovery_pct?: number } }>('/settings/holds');
+    return Number(cached?.settings?.max_advance_recovery_pct ?? 50);
+  });
+  const [allowPartialPayments, setAllowPartialPayments] = useState(() => {
+    const cached = getCachedApi<{ settings: { allow_partial_payments?: boolean } }>('/settings/holds');
+    return cached?.settings?.allow_partial_payments !== false;
+  });
 
   const [payForm, setPayForm] = useState({ worker_id: '', amount: 0, advance_recovery: 0, payment_mode: 'Cash', reference: '' });
   const [advForm, setAdvForm] = useState({ worker_id: '', amount: 500, payment_mode: 'Cash', reference: '' });

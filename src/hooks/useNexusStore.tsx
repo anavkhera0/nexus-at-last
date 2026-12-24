@@ -1,5 +1,5 @@
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { apiRequest, setSessionToken } from '../lib/api';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { apiRequest, invalidateApiCache, prefetchWorkspaceData, setActiveCacheCompany, setSessionToken } from '../lib/api';
 import { auth, logOut, onIdTokenChanged, signInWithGoogle, type User } from '../lib/firebase';
 import type { AppNavView, AuthorizedCompany, NexusSessionContext } from '../types';
 
@@ -16,10 +16,16 @@ export interface NavigationTarget {
   nonce: number;
 }
 
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
 export interface ToastMessage {
   id: string;
   tone: 'success' | 'error' | 'info';
   text: string;
+  action?: ToastAction;
 }
 
 interface PendingSwitch {
@@ -45,10 +51,11 @@ interface NexusStoreValue {
   setHasUnsavedChanges: (dirty: boolean) => void;
   companyEpoch: number;
   toasts: ToastMessage[];
-  notify: (tone: ToastMessage['tone'], text: string) => void;
+  notify: (tone: ToastMessage['tone'], text: string, action?: ToastAction) => void;
   dismissToast: (id: string) => void;
   reconnectSession: () => Promise<void>;
   refreshSession: () => Promise<void>;
+  forceRefreshWorkspace: () => void;
   requestCompanySwitch: (company: AuthorizedCompany) => void;
   pendingSwitch: PendingSwitch | null;
   confirmPendingSwitch: () => Promise<void>;
@@ -89,17 +96,27 @@ export function NexusProvider({ children }: { children: React.ReactNode }) {
     setNavigationTarget(null);
   }, []);
 
-  const notify = useCallback((tone: ToastMessage['tone'], text: string) => {
+  const notify = useCallback((tone: ToastMessage['tone'], text: string, action?: ToastAction) => {
     const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    setToasts((prev) => [...prev.slice(-3), { id, tone, text }]);
+    setToasts((prev) => [...prev.slice(-2), { id, tone, text, action }]);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4500);
+    }, action ? 6500 : 4500);
   }, []);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
+
+  useEffect(() => {
+    if (!hasUnsavedChanges) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [hasUnsavedChanges]);
 
   const reconnectSession = useCallback(async () => {
     if (!auth.currentUser) {
@@ -117,9 +134,14 @@ export function NexusProvider({ children }: { children: React.ReactNode }) {
         method: 'POST',
         body: {},
       });
+      setActiveCacheCompany(data.session.active_company?.company_id ?? null);
       setSession(data.session);
       setCompanyEpoch((n) => n + 1);
+      if (data.session.active_company) {
+        prefetchWorkspaceData();
+      }
     } catch (err) {
+      setActiveCacheCompany(null);
       setSession(null);
       setConnectionError(err instanceof Error ? err.message : 'Unable to connect to Nexus workspace session');
     } finally {
@@ -145,6 +167,7 @@ export function NexusProvider({ children }: { children: React.ReactNode }) {
         void reconnectSession();
       } else {
         activeUidRef.current = null;
+        setActiveCacheCompany(null);
         setSessionToken(null);
         setSession(null);
         setConnectionError(null);
@@ -170,6 +193,7 @@ export function NexusProvider({ children }: { children: React.ReactNode }) {
 
   const signOutUser = useCallback(async () => {
     await logOut();
+    setActiveCacheCompany(null);
     setSessionToken(null);
     setSession(null);
     setActiveView('dashboard');
@@ -185,6 +209,13 @@ export function NexusProvider({ children }: { children: React.ReactNode }) {
     }
   }, [reconnectSession]);
 
+  const forceRefreshWorkspace = useCallback(() => {
+    invalidateApiCache(['*']);
+    setCompanyEpoch((n) => n + 1);
+    prefetchWorkspaceData();
+    notify('info', 'Refreshing latest workspace data…');
+  }, [notify]);
+
   const executeSwitch = useCallback(
     async (companyId: string, companyName: string) => {
       try {
@@ -192,10 +223,14 @@ export function NexusProvider({ children }: { children: React.ReactNode }) {
           '/session/switch-company',
           { method: 'POST', body: { company_id: companyId } }
         );
+        setActiveCacheCompany(res.session.active_company?.company_id ?? null);
         setSession(res.session);
         setHasUnsavedChanges(false);
         setCompanyEpoch((n) => n + 1);
         setActiveView('dashboard');
+        if (res.session.active_company) {
+          prefetchWorkspaceData();
+        }
         notify('success', `Switched to ${companyName} (${res.active_company.role})`);
       } catch (err) {
         notify('error', err instanceof Error ? err.message : 'Company switch failed');
@@ -229,54 +264,86 @@ export function NexusProvider({ children }: { children: React.ReactNode }) {
 
   const onCompanyCreated = useCallback(
     (newSession: NexusSessionContext) => {
+      setActiveCacheCompany(newSession.active_company?.company_id ?? null);
       setSession(newSession);
       setWizardOpen(false);
       setHasUnsavedChanges(false);
       setCompanyEpoch((n) => n + 1);
       setActiveView('dashboard');
+      if (newSession.active_company) {
+        prefetchWorkspaceData();
+      }
       notify('success', `Created ${newSession.active_company?.display_name ?? 'company'} — assigned as Admin & Owner`);
     },
     [notify]
   );
 
-  return (
-    <NexusContext.Provider
-      value={{
-        firebaseUser,
-        authReady,
-        signingIn,
-        signIn,
-        signOutUser,
-        session,
-        loading,
-        connectionError,
-        activeView,
-        setActiveView,
-        navigationTarget,
-        navigateTo,
-        clearNavigationTarget,
-        hasUnsavedChanges,
-        setHasUnsavedChanges,
-        companyEpoch,
-        toasts,
-        notify,
-        dismissToast,
-        reconnectSession,
-        refreshSession,
-        requestCompanySwitch,
-        pendingSwitch,
-        confirmPendingSwitch,
-        cancelPendingSwitch,
-        wizardOpen,
-        setWizardOpen,
-        archivedModalOpen,
-        setArchivedModalOpen,
-        onCompanyCreated,
-      }}
-    >
-      {children}
-    </NexusContext.Provider>
+  const contextValue = useMemo<NexusStoreValue>(
+    () => ({
+      firebaseUser,
+      authReady,
+      signingIn,
+      signIn,
+      signOutUser,
+      session,
+      loading,
+      connectionError,
+      activeView,
+      setActiveView,
+      navigationTarget,
+      navigateTo,
+      clearNavigationTarget,
+      hasUnsavedChanges,
+      setHasUnsavedChanges,
+      companyEpoch,
+      toasts,
+      notify,
+      dismissToast,
+      reconnectSession,
+      refreshSession,
+      forceRefreshWorkspace,
+      requestCompanySwitch,
+      pendingSwitch,
+      confirmPendingSwitch,
+      cancelPendingSwitch,
+      wizardOpen,
+      setWizardOpen,
+      archivedModalOpen,
+      setArchivedModalOpen,
+      onCompanyCreated,
+    }),
+    [
+      firebaseUser,
+      authReady,
+      signingIn,
+      signIn,
+      signOutUser,
+      session,
+      loading,
+      connectionError,
+      activeView,
+      navigationTarget,
+      navigateTo,
+      clearNavigationTarget,
+      hasUnsavedChanges,
+      companyEpoch,
+      toasts,
+      notify,
+      dismissToast,
+      reconnectSession,
+      refreshSession,
+      forceRefreshWorkspace,
+      requestCompanySwitch,
+      pendingSwitch,
+      confirmPendingSwitch,
+      cancelPendingSwitch,
+      wizardOpen,
+      archivedModalOpen,
+      onCompanyCreated,
+    ]
   );
+
+  return <NexusContext.Provider value={contextValue}>{children}</NexusContext.Provider>;
 }
 
 export function useNexusStore(): NexusStoreValue {

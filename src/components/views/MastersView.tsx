@@ -1,7 +1,13 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, ArrowLeft, ArrowRight, Check, Copy, Edit3, History, Plus, Power, Search, Trash2, X } from 'lucide-react';
 import { useNexusStore } from '../../hooks/useNexusStore';
-import { apiRequest } from '../../lib/api';
+import { apiRequest, getCachedApi } from '../../lib/api';
+import {
+  suggestGroupCode,
+  suggestReasonCode,
+  suggestSkuFromName,
+  suggestWorkerCode,
+} from '../../lib/autofill';
 import {
   basisLabel,
   categoryLabel,
@@ -245,23 +251,41 @@ const EMPTY_PRODUCT_FORM = (defaultSgId: string, defaultSgSizes: string[]): Prod
 export function MastersView() {
   const { session, companyEpoch, notify } = useNexusStore();
   const [tab, setTab] = useState<MastersTab>('products');
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !getCachedApi<{ products: ProductMasterRow[] }>('/products'));
 
-  const [products, setProducts] = useState<ProductMasterRow[]>([]);
-  const [productGroups, setProductGroups] = useState<ProductGroup[]>([]);
-  const [productTypes, setProductTypes] = useState<ProductType[]>([]);
-  const [brands, setBrands] = useState<Brand[]>([]);
-  const [sizeGroups, setSizeGroups] = useState<SizeGroup[]>([]);
-  const [workers, setWorkers] = useState<WorkerMasterRow[]>([]);
-  const [reasons, setReasons] = useState<ReasonMaster[]>([]);
-  const [penaltyRules, setPenaltyRules] = useState<DefectPenaltyRule[]>([]);
+  const [products, setProducts] = useState<ProductMasterRow[]>(
+    () => getCachedApi<{ products: ProductMasterRow[] }>('/products')?.products ?? []
+  );
+  const [productGroups, setProductGroups] = useState<ProductGroup[]>(
+    () => getCachedApi<{ product_groups: ProductGroup[] }>('/product-groups')?.product_groups ?? []
+  );
+  const [productTypes, setProductTypes] = useState<ProductType[]>(
+    () => getCachedApi<{ product_types: ProductType[] }>('/product-types')?.product_types ?? []
+  );
+  const [brands, setBrands] = useState<Brand[]>(
+    () => getCachedApi<{ brands: Brand[] }>('/brands')?.brands ?? []
+  );
+  const [sizeGroups, setSizeGroups] = useState<SizeGroup[]>(
+    () => getCachedApi<{ size_groups: SizeGroup[] }>('/size-groups')?.size_groups ?? []
+  );
+  const [workers, setWorkers] = useState<WorkerMasterRow[]>(
+    () => getCachedApi<{ workers: WorkerMasterRow[] }>('/workers')?.workers ?? []
+  );
+  const [reasons, setReasons] = useState<ReasonMaster[]>(
+    () => getCachedApi<{ reasons: ReasonMaster[] }>('/reasons')?.reasons ?? []
+  );
+  const [penaltyRules, setPenaltyRules] = useState<DefectPenaltyRule[]>(
+    () => getCachedApi<{ rules: DefectPenaltyRule[] }>('/defect-penalty-rules')?.rules ?? []
+  );
 
   // Filters
   const [prodQuery, setProdQuery] = useState('');
+  const deferredProdQuery = useDeferredValue(prodQuery);
   const [prodStatus, setProdStatus] = useState<'ALL' | 'ACTIVE' | 'DRAFT' | 'INACTIVE'>('ALL');
   const [prodGroupFilter, setProdGroupFilter] = useState('');
   const [prodSgFilter, setProdSgFilter] = useState('');
   const [workerQuery, setWorkerQuery] = useState('');
+  const deferredWorkerQuery = useDeferredValue(workerQuery);
   const [workerCatFilter, setWorkerCatFilter] = useState<'ALL' | WorkerCategory>('ALL');
 
   // Product 5-tab modal
@@ -395,7 +419,7 @@ export function MastersView() {
   const canManageWorkers = Boolean(session?.active_company?.permissions.manageWorkers);
 
   const loadAll = useCallback(async () => {
-    setLoading(true);
+    setLoading((prev) => prev && !getCachedApi<{ products: ProductMasterRow[] }>('/products'));
     try {
       const [pRes, pgRes, ptRes, brRes, sgRes, wRes, rRes, dprRes] = await Promise.all([
         apiRequest<{ products: ProductMasterRow[] }>('/products'),
@@ -429,28 +453,33 @@ export function MastersView() {
 
   // Derived lists
   const activeSizeGroups = useMemo(() => sizeGroups.filter((g) => g.active === 1), [sizeGroups]);
+  const workerById = useMemo(() => new Map(workers.map((w) => [w.worker_id, w])), [workers]);
+  const penaltyRuleById = useMemo(() => new Map(penaltyRules.map((pr) => [pr.penalty_rule_id, pr])), [penaltyRules]);
+
   const filteredProducts = useMemo(() => {
-    const q = prodQuery.trim().toLowerCase();
+    const q = deferredProdQuery.trim().toLowerCase();
     return products.filter((p) => {
       if (prodStatus !== 'ALL' && p.status !== prodStatus) return false;
       if (prodGroupFilter && p.product_group_id !== prodGroupFilter) return false;
       if (prodSgFilter && p.size_group_id !== prodSgFilter) return false;
       if (q) {
-        const hay = `${p.name} ${p.sku} ${p.product_code ?? ''} ${p.product_group_name ?? ''} ${p.brand_name ?? ''}`.toLowerCase();
+        const cutterName = p.default_cutter_id ? workerById.get(p.default_cutter_id)?.name ?? '' : '';
+        const ruleName = p.default_defect_rule_id ? penaltyRuleById.get(p.default_defect_rule_id)?.defect_category ?? '' : '';
+        const hay = `${p.name} ${p.sku} ${p.product_code ?? ''} ${p.product_group_name ?? ''} ${p.brand_name ?? ''} ${cutterName} ${ruleName}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [products, prodQuery, prodStatus, prodGroupFilter, prodSgFilter]);
+  }, [products, deferredProdQuery, prodStatus, prodGroupFilter, prodSgFilter, workerById, penaltyRuleById]);
 
   const filteredWorkers = useMemo(() => {
-    const q = workerQuery.trim().toLowerCase();
+    const q = deferredWorkerQuery.trim().toLowerCase();
     return workers.filter((w) => {
       if (workerCatFilter !== 'ALL' && w.primary_category !== workerCatFilter) return false;
-      if (q && !`${w.name} ${w.code} ${w.phone}`.toLowerCase().includes(q)) return false;
+      if (q && !`${w.name} ${w.code} ${w.phone} ${w.preferred_payment_mode ?? ''}`.toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [workers, workerQuery, workerCatFilter]);
+  }, [workers, deferredWorkerQuery, workerCatFilter]);
 
   // Product Form Helpers
   const applyGroupDefaultsToForm = useCallback(
@@ -1242,11 +1271,29 @@ export function MastersView() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#262d38]">
-                {filteredProducts.map((p) => (
-                  <tr key={p.product_id} className="hover:bg-[#1b2029]/60">
-                    <td className="px-4 py-3 font-mono text-[#93c5fd] whitespace-nowrap">{p.sku}</td>
+                {filteredProducts.map((p) => {
+                  const defaultCutter = p.default_cutter_id ? workerById.get(p.default_cutter_id) : null;
+                  const defaultRule = p.default_defect_rule_id ? penaltyRuleById.get(p.default_defect_rule_id) : null;
+                  return (
+                  <tr key={p.product_id} className="perf-row hover:bg-[#1b2029]/60">
+                    <td className="px-4 py-3 font-mono text-[#93c5fd] whitespace-nowrap">
+                      <div>{p.sku}</div>
+                      {p.product_code && p.product_code !== p.sku && (
+                        <div className="text-[10px] text-[#6b7685]">{p.product_code}</div>
+                      )}
+                    </td>
                     <td className="px-4 py-3">
                       <div className="font-medium text-[#e6edf3]">{p.name}</div>
+                      {(defaultCutter || defaultRule) && (
+                        <div className="text-[10px] text-[#9aa5b4] mt-0.5">
+                          {[
+                            defaultCutter ? `Cutter: ${defaultCutter.name}` : null,
+                            defaultRule ? `Defect Rule: ${defaultRule.defect_category}` : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </div>
+                      )}
                       {p.missing_stages && p.missing_stages.length > 0 && (
                         <div className="text-[10px] text-amber-300 font-mono mt-0.5">
                           RATE NOT CONFIGURED ({p.missing_stages.join(', ')})
@@ -1349,7 +1396,8 @@ export function MastersView() {
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
                 {filteredProducts.length === 0 && (
                   <tr>
                     <td colSpan={9} className="px-4 py-10 text-center text-[#9aa5b4]">
@@ -1395,7 +1443,7 @@ export function MastersView() {
               </thead>
               <tbody className="divide-y divide-[#262d38]">
                 {productGroups.map((g) => (
-                  <tr key={g.product_group_id} className="hover:bg-[#1b2029]/50">
+                  <tr key={g.product_group_id} className="perf-row hover:bg-[#1b2029]/50">
                     <td className="px-4 py-3">
                       <div className="font-mono text-[#93c5fd] text-[11px]">{g.code || '—'}</div>
                       <div className="font-medium text-[#e6edf3]">{g.name}</div>
@@ -1442,8 +1490,13 @@ export function MastersView() {
                           <button
                             type="button"
                             onClick={async () => {
-                              await apiRequest(`/product-groups/${g.product_group_id}/toggle-active`, { method: 'POST' });
-                              await loadAll();
+                              try {
+                                await apiRequest(`/product-groups/${g.product_group_id}/toggle-active`, { method: 'POST' });
+                                notify('success', `${g.name} ${g.active ? 'deactivated' : 'activated'}.`);
+                                await loadAll();
+                              } catch (err) {
+                                notify('error', err instanceof Error ? err.message : 'Status update failed');
+                              }
                             }}
                             className="px-2.5 py-1 bg-[#1b2029] border border-[#262d38] rounded"
                           >
@@ -1535,8 +1588,13 @@ export function MastersView() {
                       <button
                         type="button"
                         onClick={async () => {
-                          await apiRequest(`/size-groups/${sg.size_group_id}/toggle-active`, { method: 'POST' });
-                          await loadAll();
+                          try {
+                            await apiRequest(`/size-groups/${sg.size_group_id}/toggle-active`, { method: 'POST' });
+                            notify('success', `${sg.name} ${sg.active ? 'disabled' : 'enabled'}.`);
+                            await loadAll();
+                          } catch (err) {
+                            notify('error', err instanceof Error ? err.message : 'Status update failed');
+                          }
                         }}
                         className="px-2 py-1 bg-[#1b2029] border border-[#262d38] rounded"
                       >
@@ -1602,8 +1660,13 @@ export function MastersView() {
                           <button
                             type="button"
                             onClick={async () => {
-                              await apiRequest(`/product-types/${t.product_type_id}/toggle-active`, { method: 'POST' });
-                              await loadAll();
+                              try {
+                                await apiRequest(`/product-types/${t.product_type_id}/toggle-active`, { method: 'POST' });
+                                notify('success', `${t.name} ${t.active ? 'deactivated' : 'activated'}.`);
+                                await loadAll();
+                              } catch (err) {
+                                notify('error', err instanceof Error ? err.message : 'Status update failed');
+                              }
                             }}
                             className="px-2 py-1 bg-[#1b2029] border border-[#262d38] rounded"
                           >
@@ -1651,8 +1714,13 @@ export function MastersView() {
                           <button
                             type="button"
                             onClick={async () => {
-                              await apiRequest(`/brands/${b.brand_id}/toggle-active`, { method: 'POST' });
-                              await loadAll();
+                              try {
+                                await apiRequest(`/brands/${b.brand_id}/toggle-active`, { method: 'POST' });
+                                notify('success', `${b.name} ${b.active ? 'deactivated' : 'activated'}.`);
+                                await loadAll();
+                              } catch (err) {
+                                notify('error', err instanceof Error ? err.message : 'Status update failed');
+                              }
                             }}
                             className="px-2 py-1 bg-[#1b2029] border border-[#262d38] rounded"
                           >
@@ -1702,7 +1770,7 @@ export function MastersView() {
                   setWorkerModal({
                     open: true,
                     editingId: null,
-                    code: '',
+                    code: suggestWorkerCode('STITCHER', workers.map((w) => w.code)),
                     name: '',
                     primary_category: 'STITCHER',
                     eligible_stages: ['STITCHING'],
@@ -1735,13 +1803,18 @@ export function MastersView() {
               </thead>
               <tbody className="divide-y divide-[#262d38]">
                 {filteredWorkers.map((w) => (
-                  <tr key={w.worker_id} className="hover:bg-[#1b2029]/60">
+                  <tr key={w.worker_id} className="perf-row hover:bg-[#1b2029]/60">
                     <td className="px-4 py-3 font-mono text-[#93c5fd]">{w.code}</td>
                     <td className="px-4 py-3">
                       <div className="font-medium text-[#e6edf3]">{w.name}</div>
                       {w.phone && <div className="text-[11px] font-mono text-[#9aa5b4]">{w.phone}</div>}
                     </td>
-                    <td className="px-4 py-3 text-[#c9d1d9]">{categoryLabel(w.primary_category)}</td>
+                    <td className="px-4 py-3 text-[#c9d1d9]">
+                      <div>{categoryLabel(w.primary_category)}</div>
+                      {w.preferred_payment_mode && (
+                        <div className="text-[10px] font-mono text-[#9aa5b4]">Pay: {w.preferred_payment_mode}</div>
+                      )}
+                    </td>
                     <td className="px-4 py-3 font-mono text-[11px] text-[#9aa5b4]">{w.eligible_stages.map(stageLabel).join(', ')}</td>
                     <td className="px-4 py-3 font-mono">
                       {w.primary_category === 'CUTTER' && w.cutter_lot_range_start !== null && w.cutter_lot_range_end !== null
@@ -1777,8 +1850,13 @@ export function MastersView() {
                           <button
                             type="button"
                             onClick={async () => {
-                              await apiRequest(`/workers/${w.worker_id}/toggle-active`, { method: 'POST' });
-                              await loadAll();
+                              try {
+                                await apiRequest(`/workers/${w.worker_id}/toggle-active`, { method: 'POST' });
+                                notify('success', `${w.name} ${w.active ? 'deactivated' : 'activated'}.`);
+                                await loadAll();
+                              } catch (err) {
+                                notify('error', err instanceof Error ? err.message : 'Status update failed');
+                              }
                             }}
                             className="px-2.5 py-1 bg-[#1b2029] border border-[#262d38] rounded"
                           >
@@ -1833,7 +1911,7 @@ export function MastersView() {
               <tbody className="divide-y divide-[#262d38]">
                 {products.flatMap((p) =>
                   p.rates.map((r) => (
-                    <tr key={r.rate_id} className="hover:bg-[#1b2029]/60">
+                    <tr key={r.rate_id} className="perf-row hover:bg-[#1b2029]/60">
                       <td className="px-4 py-2.5">
                         <span className="font-mono text-[#93c5fd]">{p.sku}</span> · {p.name}
                       </td>
@@ -1916,13 +1994,16 @@ export function MastersView() {
             </div>
             <table className="w-full text-xs">
               <tbody className="divide-y divide-[#262d38]">
-                {reasons.map((r) => (
-                  <tr key={r.reason_id}>
+                {reasons.map((r) => {
+                  const linkedRule = r.default_penalty_rule_id ? penaltyRuleById.get(r.default_penalty_rule_id) : null;
+                  return (
+                  <tr key={r.reason_id} className="perf-row">
                     <td className="px-4 py-2.5 font-mono text-[#93c5fd]">{r.code}</td>
                     <td className="px-4 py-2.5">
                       <div className="text-[#e6edf3] font-medium">{r.name}</div>
                       <div className="text-[10px] font-mono text-[#9aa5b4]">
                         {r.reason_type} · Penalty: {r.penalty_mode} {r.penalty_amount > 0 ? formatCurrency(r.penalty_amount) : ''}
+                        {linkedRule ? ` · Rule: ${linkedRule.defect_category}` : ''}
                       </div>
                     </td>
                     <td className="px-4 py-2.5 font-mono text-[11px]">
@@ -1952,8 +2033,13 @@ export function MastersView() {
                           <button
                             type="button"
                             onClick={async () => {
-                              await apiRequest(`/reasons/${r.reason_id}/toggle-active`, { method: 'POST' });
-                              await loadAll();
+                              try {
+                                await apiRequest(`/reasons/${r.reason_id}/toggle-active`, { method: 'POST' });
+                                notify('success', `${r.name} ${r.active ? 'disabled' : 'enabled'}.`);
+                                await loadAll();
+                              } catch (err) {
+                                notify('error', err instanceof Error ? err.message : 'Status update failed');
+                              }
                             }}
                             className="px-2 py-1 bg-[#1b2029] border border-[#262d38] rounded"
                           >
@@ -1963,7 +2049,8 @@ export function MastersView() {
                       )}
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -2033,8 +2120,13 @@ export function MastersView() {
                           <button
                             type="button"
                             onClick={async () => {
-                              await apiRequest(`/defect-penalty-rules/${pr.penalty_rule_id}/toggle-active`, { method: 'POST' });
-                              await loadAll();
+                              try {
+                                await apiRequest(`/defect-penalty-rules/${pr.penalty_rule_id}/toggle-active`, { method: 'POST' });
+                                notify('success', `${pr.defect_category} ${pr.active ? 'disabled' : 'enabled'}.`);
+                                await loadAll();
+                              } catch (err) {
+                                notify('error', err instanceof Error ? err.message : 'Status update failed');
+                              }
                             }}
                             className="px-2 py-1 bg-[#1b2029] border border-[#262d38] rounded"
                           >
@@ -2140,7 +2232,25 @@ export function MastersView() {
               </div>
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className={labelCls}>SKU *</label>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-[11px] text-[#9aa5b4]">SKU *</label>
+                    {!prodForm.editingId && prodForm.name.trim() && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const nextSku = suggestSkuFromName(prodForm.name, products.map((p) => p.sku));
+                          setProdForm((prev) => ({
+                            ...prev,
+                            sku: nextSku,
+                            product_code: prev.product_code && prev.product_code !== prev.sku ? prev.product_code : nextSku,
+                          }));
+                        }}
+                        className="text-[10px] font-mono text-[#93c5fd] hover:underline"
+                      >
+                        Suggest
+                      </button>
+                    )}
+                  </div>
                   <input
                     className={`${fieldCls} font-mono`}
                     value={prodForm.sku}
@@ -3035,7 +3145,23 @@ export function MastersView() {
           {inlineModal === 'group' && (
             <>
               <div>
-                <label className={labelCls}>Code</label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-[11px] text-[#9aa5b4]">Code</label>
+                  {inlineGroup.name.trim() && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setInlineGroup((prev) => ({
+                          ...prev,
+                          code: suggestGroupCode(prev.name, productGroups.map((g) => g.code ?? '')),
+                        }))
+                      }
+                      className="text-[10px] font-mono text-[#93c5fd] hover:underline"
+                    >
+                      Suggest
+                    </button>
+                  )}
+                </div>
                 <input className={`${fieldCls} font-mono`} value={inlineGroup.code} onChange={(e) => setInlineGroup({ ...inlineGroup, code: e.target.value.toUpperCase() })} placeholder="PG-WINTER" />
               </div>
               <div>
@@ -3141,7 +3267,26 @@ export function MastersView() {
       >
         <div className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div><label className={labelCls}>Code</label><input className={`${fieldCls} font-mono`} value={pgForm.code} onChange={(e) => setPgForm({ ...pgForm, code: e.target.value.toUpperCase() })} placeholder="PG-KIDS" /></div>
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-[11px] text-[#9aa5b4]">Code</label>
+                {!pgForm.editingId && pgForm.name.trim() && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPgForm((prev) => ({
+                        ...prev,
+                        code: suggestGroupCode(prev.name, productGroups.map((g) => g.code ?? '')),
+                      }))
+                    }
+                    className="text-[10px] font-mono text-[#93c5fd] hover:underline"
+                  >
+                    Suggest
+                  </button>
+                )}
+              </div>
+              <input className={`${fieldCls} font-mono`} value={pgForm.code} onChange={(e) => setPgForm({ ...pgForm, code: e.target.value.toUpperCase() })} placeholder="PG-KIDS" />
+            </div>
             <div className="sm:col-span-2"><label className={labelCls}>Group Name *</label><input className={fieldCls} value={pgForm.name} onChange={(e) => setPgForm({ ...pgForm, name: e.target.value })} placeholder="Kids Wear / Kids Lower" /></div>
             <div className="sm:col-span-2"><label className={labelCls}>Description</label><input className={fieldCls} value={pgForm.description} onChange={(e) => setPgForm({ ...pgForm, description: e.target.value })} /></div>
             <div>
@@ -3423,7 +3568,26 @@ export function MastersView() {
       <Modal open={workerModal.open} onClose={() => setWorkerModal({ ...workerModal, open: false })} title={workerModal.editingId ? 'Edit Worker / Cutter' : 'New Worker / Cutter'} maxWidth="max-w-md">
         <div className="space-y-3">
           <div className="grid grid-cols-2 gap-3">
-            <div><label className={labelCls}>Code *</label><input className={`${fieldCls} font-mono`} value={workerModal.code} onChange={(e) => setWorkerModal({ ...workerModal, code: e.target.value.toUpperCase() })} placeholder="W-07" /></div>
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-[11px] text-[#9aa5b4]">Code *</label>
+                {!workerModal.editingId && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setWorkerModal((prev) => ({
+                        ...prev,
+                        code: suggestWorkerCode(prev.primary_category, workers.map((w) => w.code)),
+                      }))
+                    }
+                    className="text-[10px] font-mono text-[#93c5fd] hover:underline"
+                  >
+                    Suggest
+                  </button>
+                )}
+              </div>
+              <input className={`${fieldCls} font-mono`} value={workerModal.code} onChange={(e) => setWorkerModal({ ...workerModal, code: e.target.value.toUpperCase() })} placeholder="W-07" />
+            </div>
             <div><label className={labelCls}>Full Name *</label><input className={fieldCls} value={workerModal.name} onChange={(e) => setWorkerModal({ ...workerModal, name: e.target.value })} /></div>
           </div>
           <div>
@@ -3439,7 +3603,15 @@ export function MastersView() {
                   STITCHER: 'STITCHING',
                   PACKER: 'PACKING',
                 };
-                setWorkerModal({ ...workerModal, primary_category: cat, eligible_stages: [stageMap[cat]] });
+                setWorkerModal((prev) => ({
+                  ...prev,
+                  primary_category: cat,
+                  eligible_stages: [stageMap[cat]],
+                  code:
+                    !prev.editingId && (!prev.code.trim() || /^(CUT|PRT|ST|PK|W)-\d+$/i.test(prev.code.trim()))
+                      ? suggestWorkerCode(cat, workers.map((w) => w.code))
+                      : prev.code,
+                }));
               }}
             >
               <option value="CUTTER">Cutter (Cutting + Cutter Lot Ranges)</option>
@@ -3607,7 +3779,23 @@ export function MastersView() {
               </select>
             </div>
             <div>
-              <label className={labelCls}>Code *</label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-[11px] text-[#9aa5b4]">Code *</label>
+                {!reasonForm.editingId && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setReasonForm((prev) => ({
+                        ...prev,
+                        code: suggestReasonCode(prev.reason_type, prev.name, reasons.map((r) => r.code)),
+                      }))
+                    }
+                    className="text-[10px] font-mono text-[#93c5fd] hover:underline"
+                  >
+                    Suggest
+                  </button>
+                )}
+              </div>
               <input
                 disabled={Boolean(reasonForm.editingId)}
                 className={`${fieldCls} font-mono`}

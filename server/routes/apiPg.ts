@@ -765,13 +765,44 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         ),
       }));
 
-      const notifications: Array<{ id: string; level: 'info' | 'warning'; title: string; detail: string }> = [];
+      const notifications: Array<{
+        id: string;
+        level: 'critical' | 'warning' | 'info';
+        title: string;
+        detail: string;
+        target_view?: string;
+        target_sub_tab?: string;
+        count?: number;
+      }> = [];
+      if (recon.invariants.non_packer_piece_balances > 0 || recon.invariants.non_stitcher_alterations > 0) {
+        notifications.push({
+          id: 'notif_invariant',
+          level: 'critical',
+          title: 'Ledger invariant check required',
+          detail: `${recon.invariants.non_packer_piece_balances} non-packer balance(s) · ${recon.invariants.non_stitcher_alterations} alteration mismatch(es).`,
+          target_view: 'reports',
+          count: recon.invariants.non_packer_piece_balances + recon.invariants.non_stitcher_alterations,
+        });
+      }
       if (pendingAlt > 0) {
         notifications.push({
           id: 'notif_alt',
           level: 'warning',
           title: `${pendingAlt} piece(s) pending alteration`,
           detail: 'Assign an eligible Stitching worker in the Alteration queue.',
+          target_view: 'alteration',
+          count: pendingAlt,
+        });
+      }
+      if (recon.total_held > 0) {
+        notifications.push({
+          id: 'notif_holds',
+          level: 'warning',
+          title: `₹${round2(recon.total_held).toLocaleString('en-IN')} held across ${recon.workers_with_holds} worker(s)`,
+          detail: 'Clear linked alterations or reconcile packer balances to release holds.',
+          target_view: 'worker-pay',
+          target_sub_tab: 'holds',
+          count: recon.workers_with_holds,
         });
       }
       if (recon.packer_outstanding_pieces > 0) {
@@ -780,6 +811,26 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
           level: 'info',
           title: `${recon.packer_outstanding_pieces} piece(s) held by Packers`,
           detail: 'Reconcile via FIFO to release linked per-piece financial holds.',
+          target_view: 'packer-balance',
+          count: recon.packer_outstanding_pieces,
+        });
+      }
+      if (recon.total_payable > 0) {
+        notifications.push({
+          id: 'notif_payable',
+          level: 'info',
+          title: `₹${round2(recon.total_payable).toLocaleString('en-IN')} ready for payroll settlement`,
+          detail: 'Review payable worker balances and settle via Payroll.',
+          target_view: 'payroll',
+        });
+      }
+      if (recon.total_advances_outstanding > recon.total_payable && recon.total_advances_outstanding > 0) {
+        notifications.push({
+          id: 'notif_advances',
+          level: 'warning',
+          title: 'Open advances exceed payable earnings',
+          detail: `₹${round2(recon.total_advances_outstanding).toLocaleString('en-IN')} unrecovered vs ₹${round2(recon.total_payable).toLocaleString('en-IN')} payable.`,
+          target_view: 'payroll',
         });
       }
 
@@ -3342,6 +3393,7 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         product_name: pMap.get(a.productId)?.name || '',
         size_code: a.sizeCode,
         packer_name: wMap.get(a.packerId)?.name || '',
+        original_stitcher_id: a.originalStitcherId || null,
         original_stitcher_name: a.originalStitcherId ? wMap.get(a.originalStitcherId)?.name || null : null,
         alteration_worker_name: a.alterationWorkerId ? wMap.get(a.alterationWorkerId)?.name || null : null,
         qty: a.qty,

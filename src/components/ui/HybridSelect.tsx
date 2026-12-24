@@ -1,5 +1,7 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { ChevronDown, Plus, Search, X } from 'lucide-react';
+import { useNexusStore } from '../../hooks/useNexusStore';
+import { companyScopedStorageKey } from '../../lib/smartErp';
 
 export interface HybridSelectOption {
   value: string;
@@ -42,7 +44,11 @@ export function HybridSelect({
   hintText = null,
   className = '',
 }: HybridSelectProps) {
+  const { session } = useNexusStore();
+  const activeCompanyId = session?.active_company?.company_id ?? null;
+  const listboxId = useId();
   const [open, setOpen] = useState(false);
+  const [dropUp, setDropUp] = useState(false);
   const [query, setQuery] = useState('');
   const [highlightIdx, setHighlightIdx] = useState(0);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -50,22 +56,27 @@ export function HybridSelect({
 
   const selected = useMemo(() => options.find((o) => o.value === value) ?? null, [options, value]);
 
+  const storageKey = useMemo(
+    () => (recentKey ? companyScopedStorageKey(activeCompanyId, `recent_${recentKey}`) : null),
+    [activeCompanyId, recentKey]
+  );
+
   const recentIds = useMemo<string[]>(() => {
-    if (!recentKey || typeof localStorage === 'undefined') return [];
+    if (!storageKey || typeof localStorage === 'undefined') return [];
     try {
-      const raw = localStorage.getItem(`nexus_recent_${recentKey}`);
+      const raw = localStorage.getItem(storageKey);
       const parsed = raw ? JSON.parse(raw) : [];
       return Array.isArray(parsed) ? parsed.map(String) : [];
     } catch {
       return [];
     }
-  }, [recentKey, open]);
+  }, [storageKey, open]);
 
   const recordRecent = (val: string) => {
-    if (!recentKey || !val || typeof localStorage === 'undefined') return;
+    if (!storageKey || !val || typeof localStorage === 'undefined') return;
     try {
       const next = [val, ...recentIds.filter((r) => r !== val)].slice(0, 4);
-      localStorage.setItem(`nexus_recent_${recentKey}`, JSON.stringify(next));
+      localStorage.setItem(storageKey, JSON.stringify(next));
     } catch {
       // ignore
     }
@@ -91,6 +102,11 @@ export function HybridSelect({
   useEffect(() => {
     if (!open) return;
     setHighlightIdx(0);
+    if (containerRef.current) {
+      const rect = containerRef.current.getBoundingClientRect();
+      const spaceBelow = window.innerHeight - rect.bottom;
+      setDropUp(spaceBelow < 270 && rect.top > spaceBelow);
+    }
     window.setTimeout(() => searchInputRef.current?.focus(), 10);
   }, [open]);
 
@@ -122,6 +138,7 @@ export function HybridSelect({
     }
     if (e.key === 'Escape') {
       e.preventDefault();
+      e.stopPropagation();
       setOpen(false);
       return;
     }
@@ -138,9 +155,11 @@ export function HybridSelect({
     }
   };
 
+  const activeOptionId = open && filtered[highlightIdx] ? `${listboxId}-opt-${highlightIdx}` : undefined;
+
   return (
     <div ref={containerRef} className={`relative ${className}`} onKeyDown={handleKeyDown}>
-      <div className="flex items-center">
+      <div className="flex items-center relative">
         <button
           id={id}
           type="button"
@@ -148,7 +167,10 @@ export function HybridSelect({
           onClick={() => !disabled && setOpen((o) => !o)}
           aria-expanded={open}
           aria-haspopup="listbox"
-          className={`w-full h-9 px-3 bg-[#0e1116] border border-[#262d38] rounded text-xs text-left flex items-center justify-between gap-2 focus:outline-none focus:border-[#3b82f6] disabled:opacity-50 transition-colors`}
+          aria-controls={open ? listboxId : undefined}
+          className={`w-full h-9 pl-3 ${
+            clearable && selected && !disabled ? 'pr-12' : 'pr-8'
+          } bg-[#0e1116] border border-[#262d38] rounded text-xs text-left flex items-center justify-between gap-2 focus:outline-none focus:border-[#3b82f6] disabled:opacity-50 transition-colors`}
         >
           <span className="min-w-0 flex-1 truncate flex items-center gap-2">
             {selected ? (
@@ -161,35 +183,42 @@ export function HybridSelect({
               <span className="text-[#6b7685] truncate">{placeholder}</span>
             )}
           </span>
-          <span className="flex items-center gap-1 shrink-0">
-            {clearable && selected && !disabled && (
-              <span
-                role="button"
-                tabIndex={-1}
-                aria-label="Clear selection"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onChange('');
-                  setQuery('');
-                }}
-                className="p-0.5 text-[#9aa5b4] hover:text-[#e6edf3] rounded"
-              >
-                <X className="w-3 h-3" />
-              </span>
-            )}
-            <ChevronDown className="w-3.5 h-3.5 text-[#9aa5b4]" />
-          </span>
         </button>
+        <div className="absolute right-2 flex items-center gap-0.5 pointer-events-none">
+          {clearable && selected && !disabled && (
+            <button
+              type="button"
+              aria-label="Clear selection"
+              onClick={(e) => {
+                e.stopPropagation();
+                onChange('');
+                setQuery('');
+              }}
+              className="pointer-events-auto p-1 text-[#9aa5b4] hover:text-[#e6edf3] rounded focus:outline-none focus:ring-1 focus:ring-[#3b82f6]"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          )}
+          <ChevronDown className="w-3.5 h-3.5 text-[#9aa5b4]" />
+        </div>
       </div>
       {hintText && <p className="mt-1 text-[10px] text-[#9aa5b4]">{hintText}</p>}
 
       {open && (
-        <div className="absolute left-0 right-0 mt-1 bg-[#151921] border border-[#262d38] rounded-md shadow-2xl z-50 overflow-hidden">
+        <div
+          className={`absolute left-0 right-0 ${
+            dropUp ? 'bottom-full mb-1' : 'mt-1'
+          } bg-[#151921] border border-[#262d38] rounded-md shadow-2xl z-50 overflow-hidden`}
+        >
           <div className="p-2 border-b border-[#262d38] flex items-center gap-2 bg-[#12161d]">
             <Search className="w-3.5 h-3.5 text-[#6b7685] shrink-0" />
             <input
               ref={searchInputRef}
               type="text"
+              role="combobox"
+              aria-expanded={open}
+              aria-controls={listboxId}
+              aria-activedescendant={activeOptionId}
               value={query}
               onChange={(e) => {
                 setQuery(e.target.value);
@@ -210,7 +239,7 @@ export function HybridSelect({
             )}
           </div>
 
-          <div role="listbox" className="max-h-56 overflow-y-auto divide-y divide-[#262d38]/50">
+          <div id={listboxId} role="listbox" className="max-h-56 overflow-y-auto divide-y divide-[#262d38]/50">
             {filtered.length === 0 ? (
               <div className="px-3 py-4 text-center text-xs text-[#9aa5b4]">{emptyText}</div>
             ) : (
@@ -221,6 +250,7 @@ export function HybridSelect({
                 return (
                   <button
                     key={opt.value}
+                    id={`${listboxId}-opt-${idx}`}
                     type="button"
                     role="option"
                     aria-selected={isSelected}
@@ -236,7 +266,7 @@ export function HybridSelect({
                       <span className="truncate">{opt.label}</span>
                     </span>
                     <span className="flex items-center gap-2 shrink-0 text-[11px] text-[#9aa5b4]">
-                      {isRecent && <span className="font-mono text-[10px] text-[#3b82f6]">RECENT</span>}
+                      {isRecent && <span className="font-mono text-[10px] text-[#93c5fd]">RECENT</span>}
                       {opt.meta && <span className="truncate max-w-[140px]">{opt.meta}</span>}
                     </span>
                   </button>

@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Calculator } from 'lucide-react';
+import { computeSteppedNumber, formatDozenHint } from '../../lib/smartErp';
 import { evaluateCalcExpression } from '../../lib/validation';
 
 interface CalcNumberInputProps {
@@ -12,6 +13,7 @@ interface CalcNumberInputProps {
   step?: string;
   placeholder?: string;
   disabled?: boolean;
+  showDozenHint?: boolean;
   className?: string;
   ariaLabel?: string;
 }
@@ -25,32 +27,45 @@ export function CalcNumberInput({
   integerOnly = false,
   placeholder = '0 or =12*20',
   disabled = false,
+  showDozenHint = false,
   className = '',
   ariaLabel,
 }: CalcNumberInputProps) {
   const [text, setText] = useState(value === '' || value === null || value === undefined ? '' : String(value));
   const [error, setError] = useState<string | null>(null);
+  const [lastValid, setLastValid] = useState<number>(Number(value) || 0);
 
   useEffect(() => {
-    setText(value === '' || value === null || value === undefined ? '' : String(value));
+    const nextStr = value === '' || value === null || value === undefined ? '' : String(value);
+    setText(nextStr);
+    const num = Number(value);
+    if (Number.isFinite(num)) setLastValid(num);
     setError(null);
   }, [value]);
 
   const isExpression = /[+\-*/()=]/.test(text.trim());
   const preview = isExpression ? evaluateCalcExpression(text) : null;
+  const dozenHint = showDozenHint && !isExpression && !error ? formatDozenHint(Number(text)) : null;
 
-  const commit = () => {
+  const commit = (revertOnInvalid = false) => {
     const trimmed = text.trim();
     if (!trimmed) {
       setError(null);
-      onChange(min ?? 0);
-      setText(String(min ?? 0));
+      const fallback = min ?? 0;
+      setLastValid(fallback);
+      onChange(fallback);
+      setText(String(fallback));
       return;
     }
 
     const res = evaluateCalcExpression(trimmed);
     if (!res.ok) {
-      setError(res.error ?? 'Invalid expression');
+      if (revertOnInvalid) {
+        setText(String(lastValid));
+        setError(`Reverted invalid input — kept ${lastValid}`);
+      } else {
+        setError(res.error ?? 'Invalid expression');
+      }
       return;
     }
 
@@ -59,6 +74,7 @@ export function CalcNumberInput({
     if (max !== undefined && finalVal > max) finalVal = max;
 
     setError(null);
+    setLastValid(finalVal);
     setText(String(finalVal));
     onChange(finalVal);
   };
@@ -74,6 +90,9 @@ export function CalcNumberInput({
           value={text}
           aria-label={ariaLabel}
           placeholder={placeholder}
+          onFocus={(e) => {
+            if (!isExpression) e.currentTarget.select();
+          }}
           onChange={(e) => {
             const next = e.target.value;
             setText(next);
@@ -83,15 +102,29 @@ export function CalcNumberInput({
               if (Number.isFinite(n)) {
                 let bounded = max !== undefined ? Math.min(max, n) : n;
                 if (min !== undefined) bounded = Math.max(min, bounded);
-                onChange(integerOnly ? Math.round(bounded) : bounded);
+                const committed = integerOnly ? Math.round(bounded) : bounded;
+                setLastValid(committed);
+                onChange(committed);
               }
             }
           }}
-          onBlur={commit}
+          onBlur={() => commit(true)}
           onKeyDown={(e) => {
             if (e.key === 'Enter') {
               e.preventDefault();
-              commit();
+              commit(false);
+              return;
+            }
+            if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+              e.preventDefault();
+              const stepAmt = e.shiftKey ? 12 : 1;
+              const delta = e.key === 'ArrowUp' ? stepAmt : -stepAmt;
+              const base = Number.isFinite(Number(text)) ? Number(text) : lastValid;
+              const nextVal = computeSteppedNumber(base, delta, min, max, integerOnly);
+              setError(null);
+              setLastValid(nextVal);
+              setText(String(nextVal));
+              onChange(nextVal);
             }
           }}
           className={`w-full h-9 px-3 pr-8 bg-[#0e1116] border ${
@@ -105,7 +138,12 @@ export function CalcNumberInput({
       </div>
       {isExpression && preview?.ok && !error && (
         <p className="mt-0.5 text-[10px] font-mono tabular-nums text-[#93c5fd]">
-          = {integerOnly ? Math.round(preview.value) : Math.round(preview.value * 100) / 100} (press Enter)
+          = {integerOnly ? Math.round(preview.value) : Math.round(preview.value * 100) / 100} (Enter to apply)
+        </p>
+      )}
+      {dozenHint && (
+        <p className="mt-0.5 text-[10px] font-mono tabular-nums text-[#9aa5b4]">
+          ≈ {dozenHint}
         </p>
       )}
       {error && <p className="mt-0.5 text-[10px] text-red-300">{error}</p>}

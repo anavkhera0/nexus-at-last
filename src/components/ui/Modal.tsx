@@ -67,7 +67,7 @@ export function Modal({
             <X className="w-4 h-4" />
           </button>
         </div>
-        <div className="print-modal-body flex-1 overflow-y-auto px-5 py-4">{children}</div>
+        <div className="print-modal-body scroll-pane flex-1 overflow-y-auto px-5 py-4">{children}</div>
       </div>
     </div>
   );

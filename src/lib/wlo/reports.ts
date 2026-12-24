@@ -41,11 +41,13 @@ function inDateRange(d: Date | string | null | undefined, from?: string, to?: st
 
 function escapeCsvCell(val: unknown): string {
   if (val === null || val === undefined) return '';
+  if (typeof val === 'number') return Number.isFinite(val) ? String(val) : '';
   const s = String(val);
-  if (/[",\n\r]/.test(s)) {
-    return `"${s.replace(/"/g, '""')}"`;
+  const safe = /^[=+\-@\t\r]/.test(s) && !/^-?\d+(\.\d+)?$/.test(s.trim()) ? `'${s}` : s;
+  if (/[",\n\r]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
   }
-  return s;
+  return safe;
 }
 
 export function toUtf8BomCsv(headers: string[], rows: Array<Array<unknown>>): string {

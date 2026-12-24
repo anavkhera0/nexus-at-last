@@ -10,7 +10,8 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import { useNexusStore } from '../../hooks/useNexusStore';
-import { apiDownloadFile, apiRequest } from '../../lib/api';
+import { apiDownloadFile, apiRequest, getCachedApi } from '../../lib/api';
+import { buildDatePresetRange, buildExportFilename, type DatePresetId } from '../../lib/smartErp';
 import { categoryLabel, formatCurrency, formatDate, formatNumber, stageLabel } from '../../lib/validation';
 import type { ProductGroup, WorkerCategory } from '../../types';
 import { Modal } from '../ui/Modal';
@@ -151,10 +152,16 @@ export function ReportsView() {
   const [tab, setTab] = useState<ReportTab>('lot-wip');
   const [loading, setLoading] = useState(true);
 
-  // Filter options
-  const [workers, setWorkers] = useState<WorkerRow[]>([]);
-  const [groups, setGroups] = useState<ProductGroup[]>([]);
-  const [lots, setLots] = useState<LotOption[]>([]);
+  // Filter options (hydrated from company-scoped cache for instant switching)
+  const [workers, setWorkers] = useState<WorkerRow[]>(
+    () => getCachedApi<{ workers: WorkerRow[] }>('/workers')?.workers ?? []
+  );
+  const [groups, setGroups] = useState<ProductGroup[]>(
+    () => getCachedApi<{ groups: ProductGroup[] }>('/product-groups')?.groups ?? []
+  );
+  const [lots, setLots] = useState<LotOption[]>(
+    () => getCachedApi<{ lots: LotOption[] }>('/lots')?.lots ?? []
+  );
 
   // Active global filter state
   const [filters, setFilters] = useState({
@@ -223,31 +230,17 @@ export function ReportsView() {
   }, [session?.active_company?.company_id, companyEpoch, loadActiveReport]);
 
   const applyPreset = (preset: 'today' | 'week' | 'month' | 'all') => {
-    const now = new Date();
-    const to = now.toISOString().slice(0, 10);
-    if (preset === 'all') {
-      setFilters((f) => ({ ...f, from: '', to: '' }));
-      return;
-    }
-    if (preset === 'today') {
-      setFilters((f) => ({ ...f, from: to, to }));
-      return;
-    }
-    if (preset === 'week') {
-      const d = new Date(now);
-      d.setDate(d.getDate() - 7);
-      setFilters((f) => ({ ...f, from: d.toISOString().slice(0, 10), to }));
-      return;
-    }
-    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().slice(0, 10);
-    setFilters((f) => ({ ...f, from: monthStart, to }));
+    const mapped: DatePresetId = preset === 'week' ? '7d' : preset;
+    const range = buildDatePresetRange(mapped);
+    setFilters((f) => ({ ...f, from: range.from, to: range.to }));
   };
 
   const handleExportCsv = async () => {
     try {
       const qs = queryString ? `${queryString}&format=csv` : 'format=csv';
-      await apiDownloadFile(`/reports/${tab}?${qs}`, `nexus-${tab}-report.csv`);
-      notify('success', 'Downloaded UTF-8 BOM CSV report.');
+      const fname = buildExportFilename(session?.active_company?.company_short_code, tab, filters.from, filters.to);
+      await apiDownloadFile(`/reports/${tab}?${qs}`, fname);
+      notify('success', `Downloaded ${fname}`);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'CSV export failed');
     }

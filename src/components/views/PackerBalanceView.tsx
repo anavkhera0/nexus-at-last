@@ -1,7 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react';
 import { Search } from 'lucide-react';
 import { useNexusStore } from '../../hooks/useNexusStore';
-import { apiRequest } from '../../lib/api';
+import { apiRequest, getCachedApi } from '../../lib/api';
 import { formatDate, formatNumber } from '../../lib/validation';
 import { CalcNumberInput } from '../ui/CalcNumberInput';
 import { HybridSelect } from '../ui/HybridSelect';
@@ -49,10 +49,18 @@ interface LotRow {
 
 export function PackerBalanceView() {
   const { session, companyEpoch, notify, navigateTo, navigationTarget, clearNavigationTarget } = useNexusStore();
-  const [balances, setBalances] = useState<Balance[]>([]);
-  const [logs, setLogs] = useState<ReconLog[]>([]);
-  const [workers, setWorkers] = useState<WorkerRow[]>([]);
-  const [lots, setLots] = useState<LotRow[]>([]);
+  const [balances, setBalances] = useState<Balance[]>(
+    () => getCachedApi<{ balances: Balance[]; logs: ReconLog[] }>('/packer-balances')?.balances ?? []
+  );
+  const [logs, setLogs] = useState<ReconLog[]>(
+    () => getCachedApi<{ balances: Balance[]; logs: ReconLog[] }>('/packer-balances')?.logs ?? []
+  );
+  const [workers, setWorkers] = useState<WorkerRow[]>(
+    () => getCachedApi<{ workers: WorkerRow[] }>('/workers')?.workers ?? []
+  );
+  const [lots, setLots] = useState<LotRow[]>(
+    () => getCachedApi<{ lots: LotRow[] }>('/lots')?.lots ?? []
+  );
 
   const [fifoForm, setFifoForm] = useState({ packer_id: '', qty: 10, notes: 'Packed & verified' });
   const [issueForm, setIssueForm] = useState({
@@ -65,6 +73,7 @@ export function PackerBalanceView() {
   });
 
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
   const [statusFilter, setStatusFilter] = useState('ALL');
 
   const packers = useMemo(() => workers.filter((w) => w.active === 1 && w.primary_category === 'PACKER'), [workers]);
@@ -147,7 +156,7 @@ export function PackerBalanceView() {
   }, [issueForm.lot_id]);
 
   const filteredBalances = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return balances.filter((b) => {
       if (statusFilter === 'OPEN' && b.outstanding_qty <= 0) return false;
       if (statusFilter === 'RECONCILED' && b.outstanding_qty > 0) return false;
@@ -160,7 +169,14 @@ export function PackerBalanceView() {
         b.size_code.toLowerCase().includes(q)
       );
     });
-  }, [balances, search, statusFilter]);
+  }, [balances, deferredSearch, statusFilter]);
+
+  const fifoPackerOpenQty = useMemo(() => {
+    if (!fifoForm.packer_id) return 0;
+    return balances
+      .filter((b) => b.packer_id === fifoForm.packer_id && b.outstanding_qty > 0)
+      .reduce((sum, b) => sum + b.outstanding_qty, 0);
+  }, [balances, fifoForm.packer_id]);
 
   const selectedIssueLot = useMemo(() => lots.find((l) => l.lot_id === issueForm.lot_id) ?? null, [lots, issueForm.lot_id]);
   const issueSizeOptions = useMemo(() => {
@@ -237,11 +253,33 @@ export function PackerBalanceView() {
                 value={fifoForm.packer_id}
                 onChange={(val) => setFifoForm({ ...fifoForm, packer_id: val })}
                 clearable={false}
-                options={packers.map((p) => ({ value: p.worker_id, label: p.name, code: p.code }))}
+                hintText={fifoPackerOpenQty > 0 ? `${formatNumber(fifoPackerOpenQty)} pcs open` : 'No open balance'}
+                options={packers.map((p) => {
+                  const openQty = balances
+                    .filter((b) => b.packer_id === p.worker_id && b.outstanding_qty > 0)
+                    .reduce((s, b) => s + b.outstanding_qty, 0);
+                  return {
+                    value: p.worker_id,
+                    label: p.name,
+                    code: p.code,
+                    meta: openQty > 0 ? `${openQty} pcs open` : 'Clear',
+                  };
+                })}
               />
             </div>
             <div>
-              <label className={labelCls}>Qty to Reconcile</label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-[11px] text-[#9aa5b4]">Qty to Reconcile</label>
+                {fifoPackerOpenQty > 0 && fifoForm.qty !== fifoPackerOpenQty && (
+                  <button
+                    type="button"
+                    onClick={() => setFifoForm((prev) => ({ ...prev, qty: fifoPackerOpenQty }))}
+                    className="text-[10px] font-mono text-[#93c5fd] hover:underline"
+                  >
+                    Fill Max ({formatNumber(fifoPackerOpenQty)})
+                  </button>
+                )}
+              </div>
               <CalcNumberInput integerOnly min={1} value={fifoForm.qty} onChange={(v) => setFifoForm({ ...fifoForm, qty: v })} />
             </div>
             <div>
@@ -369,7 +407,7 @@ export function PackerBalanceView() {
           </thead>
           <tbody className="divide-y divide-[#262d38]">
             {filteredBalances.map((b, idx) => (
-              <tr key={b.balance_id} className="hover:bg-[#1b2029]/60">
+              <tr key={b.balance_id} className="perf-row hover:bg-[#1b2029]/60">
                 <td className="px-4 py-2.5 font-mono text-[#9aa5b4]">
                   #{idx + 1} · {formatDate(b.created_at)}
                 </td>

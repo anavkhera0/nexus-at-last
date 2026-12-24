@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Eye, Search } from 'lucide-react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react';
+import { Copy, Eye, Search } from 'lucide-react';
 import { useNexusStore } from '../../hooks/useNexusStore';
-import { apiRequest } from '../../lib/api';
+import { apiRequest, getCachedApi } from '../../lib/api';
+import { buildWorkerSummaryText } from '../../lib/smartErp';
 import { basisLabel, categoryLabel, formatCurrency, formatDate, formatNumber, stageLabel } from '../../lib/validation';
 import { Modal } from '../ui/Modal';
 
@@ -89,13 +90,20 @@ interface WorkerLedgerDetail {
 export function WorkerPayView() {
   const { session, companyEpoch, notify, navigateTo, navigationTarget, clearNavigationTarget } = useNexusStore();
   const [tab, setTab] = useState<'summary' | 'earnings' | 'holds'>('summary');
-  const [workers, setWorkers] = useState<WorkerSummary[]>([]);
-  const [earnings, setEarnings] = useState<EarningRow[]>([]);
-  const [holds, setHolds] = useState<HoldRow[]>([]);
+  const [workers, setWorkers] = useState<WorkerSummary[]>(
+    () => getCachedApi<{ workers: WorkerSummary[] }>('/workers')?.workers ?? []
+  );
+  const [earnings, setEarnings] = useState<EarningRow[]>(
+    () => getCachedApi<{ earnings: EarningRow[] }>('/earnings')?.earnings ?? []
+  );
+  const [holds, setHolds] = useState<HoldRow[]>(
+    () => getCachedApi<{ holds: HoldRow[] }>('/holds')?.holds ?? []
+  );
   const [releaseTarget, setReleaseTarget] = useState<HoldRow | null>(null);
   const [releaseReason, setReleaseReason] = useState('');
 
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
   const [categoryFilter, setCategoryFilter] = useState('ALL');
 
   // Worker Ledger Detail Modal
@@ -176,16 +184,16 @@ export function WorkerPayView() {
   const canManualRelease = Boolean(session?.active_company?.permissions.manualReleaseHolds);
 
   const filteredWorkers = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return workers.filter((w) => {
       if (categoryFilter !== 'ALL' && w.primary_category !== categoryFilter) return false;
       if (!q) return true;
       return w.name.toLowerCase().includes(q) || w.code.toLowerCase().includes(q) || w.primary_category.toLowerCase().includes(q);
     });
-  }, [workers, search, categoryFilter]);
+  }, [workers, deferredSearch, categoryFilter]);
 
   const filteredEarnings = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return earnings.filter((e) => {
       if (categoryFilter !== 'ALL' && e.primary_category !== categoryFilter) return false;
       if (!q) return true;
@@ -196,10 +204,10 @@ export function WorkerPayView() {
         e.stage.toLowerCase().includes(q)
       );
     });
-  }, [earnings, search, categoryFilter]);
+  }, [earnings, deferredSearch, categoryFilter]);
 
   const filteredHolds = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return holds.filter((h) => {
       if (!q) return true;
       return (
@@ -208,7 +216,7 @@ export function WorkerPayView() {
         h.product_name.toLowerCase().includes(q)
       );
     });
-  }, [holds, search]);
+  }, [holds, deferredSearch]);
 
   return (
     <div className="space-y-5">
@@ -502,6 +510,32 @@ export function WorkerPayView() {
                 <div className="text-[10px] text-[#9aa5b4]">Open Advance</div>
                 <div className="font-mono font-semibold text-[#e6edf3]">{formatCurrency(ledgerDetail.worker.advance_balance ?? 0)}</div>
               </div>
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => {
+                  const text = buildWorkerSummaryText({
+                    companyName: session?.active_company?.display_name ?? 'Nexus WLO',
+                    workerName: ledgerDetail.worker.name,
+                    workerCode: ledgerDetail.worker.code,
+                    gross: ledgerDetail.worker.total_earned ?? 0,
+                    held: ledgerDetail.worker.total_held ?? 0,
+                    advances: ledgerDetail.worker.advance_balance ?? 0,
+                    paid: ledgerDetail.worker.total_paid ?? 0,
+                    netPayable: ledgerDetail.worker.total_payable ?? 0,
+                    dateLabel: new Date().toLocaleDateString('en-IN'),
+                  });
+                  void navigator.clipboard?.writeText(text)
+                    .then(() => notify('success', 'Copied worker pay summary to clipboard.'))
+                    .catch(() => notify('error', 'Clipboard copy unavailable.'));
+                }}
+                className="h-8 px-2.5 inline-flex items-center gap-1.5 text-[11px] font-medium text-[#93c5fd] bg-[#1b2029] hover:bg-[#222834] border border-[#262d38] rounded"
+              >
+                <Copy className="w-3 h-3" />
+                <span>Copy Pay Summary</span>
+              </button>
             </div>
 
             <div className="flex flex-wrap gap-1 border-b border-[#262d38] pb-2">

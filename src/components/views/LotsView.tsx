@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Copy, Eye, Layers, Plus, Printer, Search } from 'lucide-react';
 import { useNexusStore } from '../../hooks/useNexusStore';
-import { apiRequest } from '../../lib/api';
+import { apiRequest, getCachedApi } from '../../lib/api';
 import { resolveSuggestedCutter } from '../../lib/autofill';
+import { companyScopedStorageKey } from '../../lib/smartErp';
 import {
   basisLabel,
   computeSizeQuantitiesSummary,
@@ -96,16 +97,30 @@ interface Lot {
 
 export function LotsView() {
   const { session, companyEpoch, notify, setActiveView, navigateTo, navigationTarget, clearNavigationTarget } = useNexusStore();
-  const [lots, setLots] = useState<Lot[]>([]);
-  const [products, setProducts] = useState<Product[]>([]);
-  const [workers, setWorkers] = useState<WorkerRow[]>([]);
-  const [lotSettings, setLotSettings] = useState({ lot_prefix: 'LOT', next_lot_seq: 1, cutter_range_mode: 'WARN' });
+  const [lots, setLots] = useState<Lot[]>(
+    () => getCachedApi<{ lots: Lot[] }>('/lots')?.lots ?? []
+  );
+  const [products, setProducts] = useState<Product[]>(
+    () => getCachedApi<{ products: Product[] }>('/products')?.products ?? []
+  );
+  const [workers, setWorkers] = useState<WorkerRow[]>(
+    () => getCachedApi<{ workers: WorkerRow[] }>('/workers')?.workers ?? []
+  );
+  const [lotSettings, setLotSettings] = useState(() => {
+    const cached = getCachedApi<{ settings: { lot_prefix?: string; next_lot_seq?: number; cutter_range_mode?: string } }>('/settings/holds');
+    return {
+      lot_prefix: cached?.settings?.lot_prefix || 'LOT',
+      next_lot_seq: Number(cached?.settings?.next_lot_seq || 1),
+      cutter_range_mode: cached?.settings?.cutter_range_mode || 'WARN',
+    };
+  });
 
   const [lotModal, setLotModal] = useState(false);
   const [snapshotTarget, setSnapshotTarget] = useState<Lot | null>(null);
   const [jobCardTarget, setJobCardTarget] = useState<Lot | null>(null);
 
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
   const [statusFilter, setStatusFilter] = useState('ALL');
 
   const [selectedProductId, setSelectedProductId] = useState('');
@@ -177,13 +192,14 @@ export function LotsView() {
   const recentCutterIds = useMemo<string[]>(() => {
     if (typeof localStorage === 'undefined') return [];
     try {
-      const raw = localStorage.getItem('nexus_recent_lot_cutters');
+      const key = companyScopedStorageKey(session?.active_company?.company_id, 'recent_lot_cutters');
+      const raw = localStorage.getItem(key);
       const parsed = raw ? JSON.parse(raw) : [];
       return Array.isArray(parsed) ? parsed.map(String) : [];
     } catch {
       return [];
     }
-  }, [lotModal]);
+  }, [lotModal, session?.active_company?.company_id]);
 
   const cutterSuggestion = useMemo(
     () =>
@@ -250,7 +266,7 @@ export function LotsView() {
   };
 
   const filteredLots = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return lots.filter((l) => {
       if (statusFilter !== 'ALL' && l.status !== statusFilter) return false;
       if (!q) return true;
@@ -261,7 +277,7 @@ export function LotsView() {
         (l.cutter_name || '').toLowerCase().includes(q)
       );
     });
-  }, [lots, search, statusFilter]);
+  }, [lots, deferredSearch, statusFilter]);
 
   useEffect(() => {
     if (!lotModal) return;
@@ -428,7 +444,7 @@ export function LotsView() {
           </thead>
           <tbody className="divide-y divide-[#262d38]">
             {filteredLots.map((l) => (
-              <tr key={l.lot_id} className="hover:bg-[#1b2029]/60">
+              <tr key={l.lot_id} className="perf-row hover:bg-[#1b2029]/60">
                 <td className="px-4 py-3 font-mono font-medium text-[#e6edf3] whitespace-nowrap">
                   <button
                     type="button"
@@ -694,6 +710,22 @@ export function LotsView() {
                   <div className="w-36">
                     <label className={labelCls}>Distribute Total (pcs)</label>
                     <CalcNumberInput integerOnly min={0} value={distTotal} onChange={setDistTotal} />
+                  </div>
+                  <div className="flex items-center gap-1 pb-0.5">
+                    {[60, 120, 240, 360].map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setDistTotal(preset)}
+                        className={`h-9 px-2 rounded border font-mono text-[11px] transition-colors ${
+                          distTotal === preset
+                            ? 'bg-[#2563eb]/20 border-[#3b82f6] text-[#93c5fd]'
+                            : 'bg-[#151921] border-[#262d38] text-[#9aa5b4] hover:text-[#e6edf3]'
+                        }`}
+                      >
+                        {preset}
+                      </button>
+                    ))}
                   </div>
                   <div className="w-40">
                     <label className={labelCls}>Mode</label>

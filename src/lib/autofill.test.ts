@@ -7,7 +7,11 @@ import {
   resolveDefectPenaltyPreview,
   resolvePreferredPaymentMode,
   resolveSuggestedCutter,
+  suggestGroupCode,
   suggestOpenSize,
+  suggestReasonCode,
+  suggestSkuFromName,
+  suggestWorkerCode,
 } from './autofill';
 
 const cutters = [
@@ -131,3 +135,15 @@ test('resolvePreferredPaymentMode prioritizes worker default over last used and 
     { mode: 'Cash', source: 'COMPANY_DEFAULT' }
   );
 });
+
+test('code suggestion helpers generate clean unique sequential codes', () => {
+  assert.equal(suggestSkuFromName('Kids Cotton Jogger', ['KCJ-01']), 'KCJ-02');
+  assert.equal(suggestSkuFromName('Hoodie', []), 'HOOD-01');
+  assert.equal(suggestGroupCode('Kids Wear', ['PG-KIDWEA']), 'PG-KIDWEA-02');
+  assert.equal(suggestGroupCode('Winter', []), 'PG-WINTER');
+  assert.equal(suggestWorkerCode('CUTTER', ['CUT-01', 'CUT-04', 'ST-09']), 'CUT-05');
+  assert.equal(suggestWorkerCode('PACKER', []), 'PK-01');
+  assert.equal(suggestReasonCode('ALTERATION', 'Loose Seam', ['ALT-LOOSEA']), 'ALT-LOOSEA-02');
+  assert.equal(suggestReasonCode('DEFECT', 'Torn', []), 'DEF-TORN');
+});
+
