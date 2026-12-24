@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/lib/validation.test.ts src/lib/wlo/wlo.test.ts server/nexus.test.ts"
+    "test": "tsx --test src/lib/validation.test.ts src/lib/navigation.test.ts src/lib/autofill.test.ts src/lib/wlo/wlo.test.ts server/nexus.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

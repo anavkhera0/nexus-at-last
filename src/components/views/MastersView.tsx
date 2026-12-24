@@ -80,6 +80,8 @@ interface ProductMasterRow {
   workflow_inherited?: number;
   alteration_hold_enabled: number;
   alteration_hold_qty_cap: number | null;
+  default_cutter_id?: string | null;
+  default_defect_rule_id?: string | null;
   notes: string;
   active: number;
   lot_count?: number;
@@ -99,6 +101,7 @@ interface WorkerMasterRow {
   primary_category: WorkerCategory;
   eligible_stages: ProductionStage[];
   phone: string;
+  preferred_payment_mode?: string | null;
   cutter_lot_range_start: number | null;
   cutter_lot_range_end: number | null;
   active: number;
@@ -139,6 +142,8 @@ interface ProductDraftForm {
   sizes: string[];
   alteration_hold_enabled: boolean;
   alteration_hold_qty_cap: string;
+  default_cutter_id: string;
+  default_defect_rule_id: string;
   autofillBanner: string | null;
   stageRates: Record<ProductionStage, StageRateDraft>;
   overrides: Array<{
@@ -230,6 +235,8 @@ const EMPTY_PRODUCT_FORM = (defaultSgId: string, defaultSgSizes: string[]): Prod
   sizes: defaultSgSizes,
   alteration_hold_enabled: true,
   alteration_hold_qty_cap: '',
+  default_cutter_id: '',
+  default_defect_rule_id: '',
   autofillBanner: null,
   stageRates: EMPTY_STAGE_RATES(),
   overrides: [],
@@ -340,6 +347,7 @@ export function MastersView() {
     primary_category: WorkerCategory;
     eligible_stages: ProductionStage[];
     phone: string;
+    preferred_payment_mode: string;
     cutter_lot_range_start: string;
     cutter_lot_range_end: string;
   }>({
@@ -350,6 +358,7 @@ export function MastersView() {
     primary_category: 'STITCHER',
     eligible_stages: ['STITCHING'],
     phone: '',
+    preferred_payment_mode: '',
     cutter_lot_range_start: '',
     cutter_lot_range_end: '',
   });
@@ -370,7 +379,8 @@ export function MastersView() {
     name: string;
     penalty_mode: 'NONE' | 'FIXED' | 'PER_PIECE';
     penalty_amount: number;
-  }>({ open: false, editingId: null, reason_type: 'ALTERATION', code: '', name: '', penalty_mode: 'NONE', penalty_amount: 0 });
+    default_penalty_rule_id: string;
+  }>({ open: false, editingId: null, reason_type: 'ALTERATION', code: '', name: '', penalty_mode: 'NONE', penalty_amount: 0, default_penalty_rule_id: '' });
   const [penaltyForm, setPenaltyForm] = useState<{
     open: boolean;
     editingId: string | null;
@@ -405,10 +415,12 @@ export function MastersView() {
       setWorkers(wRes.workers);
       setReasons(rRes.reasons);
       setPenaltyRules(dprRes.rules);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to load master records');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [notify]);
 
   useEffect(() => {
     if (!session?.active_company) return;
@@ -554,6 +566,8 @@ export function MastersView() {
       sizes: p.sizes,
       alteration_hold_enabled: Number(p.alteration_hold_enabled ?? 1) === 1,
       alteration_hold_qty_cap: p.alteration_hold_qty_cap !== null && p.alteration_hold_qty_cap !== undefined ? String(p.alteration_hold_qty_cap) : '',
+      default_cutter_id: p.default_cutter_id ?? '',
+      default_defect_rule_id: p.default_defect_rule_id ?? '',
       autofillBanner: null,
       stageRates,
       overrides,
@@ -825,6 +839,8 @@ export function MastersView() {
         status: targetStatus,
         alteration_hold_enabled: prodForm.alteration_hold_enabled,
         alteration_hold_qty_cap: prodForm.alteration_hold_qty_cap === '' ? null : Number(prodForm.alteration_hold_qty_cap),
+        default_cutter_id: prodForm.default_cutter_id || null,
+        default_defect_rule_id: prodForm.default_defect_rule_id || null,
         rates: compiledRatesPayload,
       };
 
@@ -935,6 +951,8 @@ export function MastersView() {
       sizes: p.sizes,
       alteration_hold_enabled: Number(p.alteration_hold_enabled ?? 1) === 1,
       alteration_hold_qty_cap: p.alteration_hold_qty_cap !== null && p.alteration_hold_qty_cap !== undefined ? String(p.alteration_hold_qty_cap) : '',
+      default_cutter_id: p.default_cutter_id ?? '',
+      default_defect_rule_id: p.default_defect_rule_id ?? '',
       autofillBanner: `Cloned from "${p.name}" — enter a unique SKU and customize any delta/override rates before saving.`,
       stageRates,
       overrides,
@@ -1689,6 +1707,7 @@ export function MastersView() {
                     primary_category: 'STITCHER',
                     eligible_stages: ['STITCHING'],
                     phone: '',
+                    preferred_payment_mode: '',
                     cutter_lot_range_start: '',
                     cutter_lot_range_end: '',
                   })
@@ -1746,6 +1765,7 @@ export function MastersView() {
                                 primary_category: w.primary_category,
                                 eligible_stages: w.eligible_stages,
                                 phone: w.phone,
+                                preferred_payment_mode: w.preferred_payment_mode ?? '',
                                 cutter_lot_range_start: w.cutter_lot_range_start !== null ? String(w.cutter_lot_range_start) : '',
                                 cutter_lot_range_end: w.cutter_lot_range_end !== null ? String(w.cutter_lot_range_end) : '',
                               })
@@ -1885,6 +1905,7 @@ export function MastersView() {
                       name: '',
                       penalty_mode: 'NONE',
                       penalty_amount: 0,
+                      default_penalty_rule_id: '',
                     })
                   }
                   className="px-2.5 py-1 text-xs font-medium text-white bg-[#2563eb] rounded"
@@ -1921,6 +1942,7 @@ export function MastersView() {
                                 name: r.name,
                                 penalty_mode: r.penalty_mode,
                                 penalty_amount: r.penalty_amount,
+                                default_penalty_rule_id: r.default_penalty_rule_id ?? '',
                               })
                             }
                             className="px-2 py-1 bg-[#1b2029] border border-[#262d38] rounded"
@@ -2206,6 +2228,44 @@ export function MastersView() {
                     min={0}
                   />
                 </div>
+              </div>
+
+              <div>
+                <label className={labelCls}>Default Cutter (for autofill)</label>
+                <HybridSelect
+                  value={prodForm.default_cutter_id}
+                  onChange={(val) => setProdForm({ ...prodForm, default_cutter_id: val })}
+                  placeholder="Optional default cutter..."
+                  options={workers
+                    .filter((w) => w.active === 1 && w.primary_category === 'CUTTER')
+                    .map((w) => ({
+                      value: w.worker_id,
+                      label: w.name,
+                      code: w.code,
+                      meta:
+                        w.cutter_lot_range_start !== null && w.cutter_lot_range_end !== null
+                          ? `Lot # ${w.cutter_lot_range_start}–${w.cutter_lot_range_end}`
+                          : undefined,
+                    }))}
+                />
+              </div>
+
+              <div>
+                <label className={labelCls}>Default Defect Penalty Rule</label>
+                <select
+                  className={fieldCls}
+                  value={prodForm.default_defect_rule_id}
+                  onChange={(e) => setProdForm({ ...prodForm, default_defect_rule_id: e.target.value })}
+                >
+                  <option value="">None (use reason rule)</option>
+                  {penaltyRules
+                    .filter((pr) => pr.active === 1)
+                    .map((pr) => (
+                      <option key={pr.penalty_rule_id} value={pr.penalty_rule_id}>
+                        {pr.defect_category} — {formatCurrency(pr.penalty_amount)} ({pr.penalty_basis})
+                      </option>
+                    ))}
+                </select>
               </div>
 
               <div className="sm:col-span-2">
@@ -3414,7 +3474,22 @@ export function MastersView() {
               </div>
             </div>
           )}
-          <div><label className={labelCls}>Phone</label><input className={fieldCls} value={workerModal.phone} onChange={(e) => setWorkerModal({ ...workerModal, phone: e.target.value })} /></div>
+          <div className="grid grid-cols-2 gap-3">
+            <div><label className={labelCls}>Phone</label><input className={fieldCls} value={workerModal.phone} onChange={(e) => setWorkerModal({ ...workerModal, phone: e.target.value })} /></div>
+            <div>
+              <label className={labelCls}>Preferred Pay Mode</label>
+              <select
+                className={fieldCls}
+                value={workerModal.preferred_payment_mode}
+                onChange={(e) => setWorkerModal({ ...workerModal, preferred_payment_mode: e.target.value })}
+              >
+                <option value="">Auto (last used)</option>
+                <option value="Cash">Cash</option>
+                <option value="Bank">Bank</option>
+                <option value="UPI">UPI</option>
+              </select>
+            </div>
+          </div>
           <div className="flex justify-end gap-2 pt-2">
             <button type="button" onClick={() => setWorkerModal({ ...workerModal, open: false })} className="px-3.5 py-2 text-xs bg-[#1b2029] border border-[#262d38] rounded">Cancel</button>
             <button
@@ -3427,6 +3502,7 @@ export function MastersView() {
                     primary_category: workerModal.primary_category,
                     eligible_stages: workerModal.eligible_stages,
                     phone: workerModal.phone,
+                    preferred_payment_mode: workerModal.preferred_payment_mode || null,
                     cutter_lot_range_start: workerModal.cutter_lot_range_start === '' ? null : Number(workerModal.cutter_lot_range_start),
                     cutter_lot_range_end: workerModal.cutter_lot_range_end === '' ? null : Number(workerModal.cutter_lot_range_end),
                   };
@@ -3556,16 +3632,39 @@ export function MastersView() {
               <CalcNumberInput value={reasonForm.penalty_amount} min={0} onChange={(v) => setReasonForm({ ...reasonForm, penalty_amount: v })} />
             </div>
           </div>
+          {reasonForm.reason_type === 'DEFECT' && (
+            <div>
+              <label className={labelCls}>Linked Default Penalty Rule (optional)</label>
+              <select
+                className={fieldCls}
+                value={reasonForm.default_penalty_rule_id}
+                onChange={(e) => setReasonForm({ ...reasonForm, default_penalty_rule_id: e.target.value })}
+              >
+                <option value="">None (use product default)</option>
+                {penaltyRules
+                  .filter((pr) => pr.active === 1)
+                  .map((pr) => (
+                    <option key={pr.penalty_rule_id} value={pr.penalty_rule_id}>
+                      {pr.defect_category} — {formatCurrency(pr.penalty_amount)} ({pr.penalty_basis})
+                    </option>
+                  ))}
+              </select>
+            </div>
+          )}
           <div className="flex justify-end gap-2 pt-2">
             <button type="button" onClick={() => setReasonForm({ ...reasonForm, open: false })} className="px-3.5 py-2 text-xs bg-[#1b2029] border border-[#262d38] rounded">Cancel</button>
             <button
               type="button"
               onClick={async () => {
                 try {
+                  const payload = {
+                    ...reasonForm,
+                    default_penalty_rule_id: reasonForm.default_penalty_rule_id || null,
+                  };
                   if (reasonForm.editingId) {
-                    await apiRequest(`/reasons/${reasonForm.editingId}`, { method: 'PATCH', body: reasonForm });
+                    await apiRequest(`/reasons/${reasonForm.editingId}`, { method: 'PATCH', body: payload });
                   } else {
-                    await apiRequest('/reasons', { method: 'POST', body: reasonForm });
+                    await apiRequest('/reasons', { method: 'POST', body: payload });
                   }
                   setReasonForm({ ...reasonForm, open: false });
                   notify('success', 'Reason master saved.');

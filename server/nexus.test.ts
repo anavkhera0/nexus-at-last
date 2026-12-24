@@ -30,8 +30,11 @@ describe('Nexus WLO PostgreSQL + Firebase Auth Integration Suite', () => {
 
   const createdIds: string[] = [];
 
-  async function api(path: string, opts: { token?: string; companyId?: string; method?: string; body?: unknown } = {}) {
-    const headers: Record<string, string> = {};
+  async function api(
+    path: string,
+    opts: { token?: string; companyId?: string; method?: string; body?: unknown; headers?: Record<string, string> } = {}
+  ) {
+    const headers: Record<string, string> = { ...(opts.headers || {}) };
     if (opts.token) headers.Authorization = `Bearer ${opts.token}`;
     if (opts.companyId) headers['x-company-id'] = opts.companyId;
     if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
@@ -242,12 +245,28 @@ describe('Nexus WLO PostgreSQL + Firebase Auth Integration Suite', () => {
     });
     assert.equal(updGrp.status, 200);
 
-    // Record Cutting, Printing (wait skip/assign stitching?), first record STITCHING (120 pcs @ ₹156/doz frozen = ₹1560)
-    const stcEntry = await api(`/lots/${lotId}/stage-work`, {
+    // Soft stage-order guard returns 409 when logging STITCHING before CUTTING/PRINTING
+    const stcWarn = await api(`/lots/${lotId}/stage-work`, {
       token: 'token_a',
       companyId: companyAId,
       method: 'POST',
       body: { stage: 'STITCHING', worker_id: stcId, eligible_qty: 120 },
+    });
+    assert.equal(stcWarn.status, 409);
+    assert.equal(stcWarn.json.code, 'WORKFLOW_WARNING_OVERRIDE_REQUIRED');
+
+    // Supervisor override succeeds and freezes rate at ₹156/doz = ₹1560 (NOT ₹1920!)
+    const stcEntry = await api(`/lots/${lotId}/stage-work`, {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: {
+        stage: 'STITCHING',
+        worker_id: stcId,
+        eligible_qty: 120,
+        allow_warning_override: true,
+        override_reason: 'Rush order stitched from pre-cut stock',
+      },
     });
     assert.equal(stcEntry.status, 201);
     assert.equal(stcEntry.json.gross_amount, 1560); // NOT 1920! Frozen snapshot worked!
@@ -480,19 +499,33 @@ describe('Nexus WLO PostgreSQL + Firebase Auth Integration Suite', () => {
     assert.equal(holdLotRes.status, 201);
     const holdLotId = String(holdLotRes.json.lot_id);
 
-    // Two stitching ledger entries on the same lot & worker (one small, one large)
-    await api(`/lots/${holdLotId}/stage-work`, {
+    // Two stitching ledger entries on the same lot & worker (using supervisor override for test setup)
+    const sw1 = await api(`/lots/${holdLotId}/stage-work`, {
       token: 'token_a',
       companyId: companyAId,
       method: 'POST',
-      body: { stage: 'STITCHING', worker_id: stcId, eligible_qty: 60 },
+      body: {
+        stage: 'STITCHING',
+        worker_id: stcId,
+        eligible_qty: 60,
+        allow_warning_override: true,
+        override_reason: 'Hold reconciliation test entry 1',
+      },
     });
-    await api(`/lots/${holdLotId}/stage-work`, {
+    assert.equal(sw1.status, 201);
+    const sw2 = await api(`/lots/${holdLotId}/stage-work`, {
       token: 'token_a',
       companyId: companyAId,
       method: 'POST',
-      body: { stage: 'STITCHING', worker_id: stcId, eligible_qty: 60 },
+      body: {
+        stage: 'STITCHING',
+        worker_id: stcId,
+        eligible_qty: 60,
+        allow_warning_override: true,
+        override_reason: 'Hold reconciliation test entry 2',
+      },
     });
+    assert.equal(sw2.status, 201);
     await api(`/lots/${holdLotId}/packing-inspection`, {
       token: 'token_a',
       companyId: companyAId,
@@ -569,5 +602,129 @@ describe('Nexus WLO PostgreSQL + Firebase Auth Integration Suite', () => {
     for (const lb of lotsB) {
       assert.ok(!lotAIds.has(lb.id), `Restored lot ID ${lb.id} must be remapped away from Company A`);
     }
+
+    // Verify Summary aggregation uses real held/payable/paid totals on by_lot & by_product
+    const repSum = await api('/reports/summary', { token: 'token_a', companyId: companyAId });
+    assert.equal(repSum.status, 200);
+    const byLot = repSum.json.by_lot as Array<{ lot_id: string; held_amount: number; payable_amount: number; paid_amount: number }>;
+    const byProduct = repSum.json.by_product as Array<{ held_amount: number; payable_amount: number; paid_amount: number }>;
+    assert.ok(byLot.some((l) => l.held_amount > 0 || l.payable_amount > 0 || l.paid_amount > 0), 'by_lot must expose real totals');
+    assert.ok(byProduct.some((p) => p.held_amount > 0 || p.payable_amount > 0 || p.paid_amount > 0), 'by_product must expose real totals');
+
+    // Filtered variance report keeps tie_out_balanced accurate
+    const varFiltered = await api(`/reports/labour-variance?productGroupId=${pgId}`, {
+      token: 'token_a',
+      companyId: companyAId,
+    });
+    assert.equal(varFiltered.status, 200);
+    assert.equal((varFiltered.json.summary as { tie_out_balanced: boolean }).tie_out_balanced, true);
+
+    // Cross-company POST /packer-balances rejected
+    const crossLotB = lotsB[0];
+    const crossBal = await api('/packer-balances', {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { packer_id: pckId, lot_id: crossLotB.id, product_id: crossLotB.productId, qty: 2 },
+    });
+    assert.equal(crossBal.status, 404);
+
+    // Alteration over-flagging rejected with 422 ALTERATION_QTY_EXCEEDED
+    const balList = await api('/packer-balances', { token: 'token_a', companyId: companyAId });
+    const openBal = (balList.json.balances as Array<{ balance_id: string; outstanding_qty: number }>).find(
+      (b) => b.outstanding_qty > 0
+    );
+    assert.ok(openBal);
+    const overAlt = await api('/alterations', {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { source_balance_id: openBal.balance_id, qty: openBal.outstanding_qty + 5, reason: 'Too many pcs' },
+    });
+    assert.equal(overAlt.status, 422);
+    assert.equal(overAlt.json.code, 'ALTERATION_QTY_EXCEEDED');
+
+    // Idempotency key replay on /payments/settle does not double-debit
+    const idempAdv = await api('/advances', {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { worker_id: stcId, amount: 250, payment_mode: 'Cash', reference: 'ADV-REV-1' },
+      headers: { 'Idempotency-Key': 'test-adv-key-1' },
+    });
+    assert.equal(idempAdv.status, 201);
+    const advId = String(idempAdv.json.advance_id);
+    const idempAdvReplay = await api('/advances', {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { worker_id: stcId, amount: 250, payment_mode: 'Cash', reference: 'ADV-REV-1' },
+      headers: { 'Idempotency-Key': 'test-adv-key-1' },
+    });
+    assert.equal(idempAdvReplay.status, 201);
+    assert.equal(idempAdvReplay.json.advance_id, advId);
+
+    // Advance reversal decrements worker advanceBalance and blocks double-reversal
+    const [wBeforeRev] = await db.select().from(workers).where(eq(workers.id, stcId));
+    const revAdv = await api(`/advances/${advId}/reverse`, {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { reason: 'Entered twice by mistake' },
+    });
+    assert.equal(revAdv.status, 200);
+    const [wAfterRev] = await db.select().from(workers).where(eq(workers.id, stcId));
+    assert.equal(
+      new Decimal(wBeforeRev.advanceBalance).minus(wAfterRev.advanceBalance).toFixed(2),
+      '250.00'
+    );
+    const revAdvAgain = await api(`/advances/${advId}/reverse`, {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { reason: 'Second attempt' },
+    });
+    assert.equal(revAdvAgain.status, 422);
+
+    // Production entry reversal marks entry REVERSED and manual-release does NOT resurrect it
+    const revEntry = await api(`/production-entries/${String(sw2.json.assignment_id)}/reverse`, {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { reason: 'Duplicate stitching entry' },
+    });
+    assert.equal(revEntry.status, 200);
+    const manRel = await api(`/holds/${lotHoldRow.id}/manual-release`, {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { reason: 'Release remaining unpaid hold after reversal' },
+    });
+    assert.equal(manRel.status, 200);
+    const holdRowsAfterRel = await db
+      .select()
+      .from(workerEarningsLedger)
+      .where(and(eq(workerEarningsLedger.companyId, companyAId), eq(workerEarningsLedger.lotId, holdLotId)));
+    const reversedRow = holdRowsAfterRel.find((r) => r.assignmentId === String(sw2.json.assignment_id));
+    assert.ok(reversedRow);
+    assert.equal(reversedRow.status, 'REVERSED', 'Manual release must never resurrect REVERSED ledger rows');
+
+    // Non-supervisor STAFF gets 403 when trying to override workflow warnings
+    const staffWorkflowDenied = await api(`/lots/${holdLotId}/stage-work`, {
+      token: 'token_staff',
+      companyId: companyAId,
+      method: 'POST',
+      body: {
+        stage: 'STITCHING',
+        worker_id: stcId,
+        eligible_qty: 10,
+        allow_warning_override: true,
+        override_reason: 'Unauthorized bypass',
+      },
+    });
+    assert.ok(
+      staffWorkflowDenied.status === 403,
+      `Expected 403 for non-supervisor workflow override, got ${staffWorkflowDenied.status}`
+    );
   });
 });

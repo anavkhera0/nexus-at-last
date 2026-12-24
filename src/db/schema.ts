@@ -1,5 +1,9 @@
+import { sql } from 'drizzle-orm';
 import {
+  type AnyPgColumn,
   boolean,
+  check,
+  index,
   integer,
   jsonb,
   numeric,
@@ -208,6 +212,8 @@ export const products = pgTable(
     productTypeId: text('product_type_id').references(() => productTypes.id, { onDelete: 'set null' }),
     brandId: text('brand_id').references(() => brands.id, { onDelete: 'set null' }),
     sizeGroupId: text('size_group_id').references(() => sizeGroups.id, { onDelete: 'set null' }),
+    defaultCutterId: text('default_cutter_id').references((): AnyPgColumn => workers.id, { onDelete: 'set null' }),
+    defaultDefectRuleId: text('default_defect_rule_id').references((): AnyPgColumn => defectPenaltyRules.id, { onDelete: 'set null' }),
     sizeGroupName: text('size_group_name').notNull().default(''),
     sizeMode: text('size_mode').notNull().default('SIZE_GROUP'), // SIZE_GROUP | CUSTOM
     customSizes: jsonb('custom_sizes').$type<string[]>().notNull().default([]),
@@ -240,7 +246,7 @@ export const productRates = pgTable('product_rates', {
     .notNull(),
   stage: text('stage').notNull(), // CUTTING | PRINTING | STITCHING | PACKING
   workerCategory: text('worker_category').notNull(),
-  workerId: text('worker_id'),
+  workerId: text('worker_id').references((): AnyPgColumn => workers.id, { onDelete: 'set null' }),
   sizeCode: text('size_code'),
   pricingMode: text('pricing_mode').notNull().default('INHERIT_GROUP'), // INHERIT_GROUP | GROUP_DELTA | FIXED_OVERRIDE
   rateBasis: text('rate_basis').notNull().default('PER_DOZEN'),
@@ -273,6 +279,7 @@ export const workers = pgTable(
     phone: text('phone').notNull().default(''),
     cutterLotRangeStart: integer('cutter_lot_range_start'),
     cutterLotRangeEnd: integer('cutter_lot_range_end'),
+    preferredPaymentMode: text('preferred_payment_mode'),
     advanceBalance: numeric('advance_balance', { precision: 12, scale: 2 }).notNull().default('0.00'),
     active: boolean('active').notNull().default(true),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
@@ -291,6 +298,7 @@ export const reasonMasters = pgTable('reason_masters', {
   name: text('name').notNull(),
   penaltyMode: text('penalty_mode').notNull().default('NONE'), // NONE | FIXED | PER_PIECE
   penaltyAmount: numeric('penalty_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  defaultPenaltyRuleId: text('default_penalty_rule_id').references((): AnyPgColumn => defectPenaltyRules.id, { onDelete: 'set null' }),
   active: boolean('active').notNull().default(true),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
@@ -376,6 +384,8 @@ export const lots = pgTable(
     productId: text('product_id')
       .references(() => products.id)
       .notNull(),
+    productGroupId: text('product_group_id').references(() => productGroups.id, { onDelete: 'set null' }),
+    sizeGroupId: text('size_group_id').references(() => sizeGroups.id, { onDelete: 'set null' }),
     cutterId: text('cutter_id').references(() => workers.id),
     plannedQty: integer('planned_qty').notNull(),
     totalPieces: integer('total_pieces').notNull(),
@@ -390,92 +400,127 @@ export const lots = pgTable(
     completedAt: timestamp('completed_at', { withTimezone: true }),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [uniqueIndex('lots_company_number_idx').on(t.companyId, t.lotNumber)]
+  (t) => [
+    uniqueIndex('lots_company_number_idx').on(t.companyId, t.lotNumber),
+    index('lots_company_status_idx').on(t.companyId, t.status),
+    check('lots_planned_qty_positive_check', sql`${t.plannedQty} > 0`),
+    check('lots_total_pieces_nonneg_check', sql`${t.totalPieces} >= 0`),
+  ]
 );
 
-export const productionEntries = pgTable('production_entries', {
-  id: text('id').primaryKey(),
-  companyId: text('company_id')
-    .references(() => companies.id, { onDelete: 'cascade' })
-    .notNull(),
-  lotId: text('lot_id')
-    .references(() => lots.id, { onDelete: 'cascade' })
-    .notNull(),
-  stage: text('stage').notNull(), // CUTTING | PRINTING | STITCHING | PACKING
-  workerId: text('worker_id')
-    .references(() => workers.id)
-    .notNull(),
-  sizeCode: text('size_code').notNull().default('ALL'),
-  assignedQty: integer('assigned_qty').notNull(),
-  acceptedQty: integer('accepted_qty').notNull(),
-  alterationQty: integer('alteration_qty').notNull().default(0),
-  defectiveQty: integer('defective_qty').notNull().default(0),
-  eligibleQty: integer('eligible_qty').notNull(),
-  rateApplied: numeric('rate_applied', { precision: 12, scale: 4 }).notNull(),
-  rateBasis: text('rate_basis').notNull(),
-  rateSource: text('rate_source').notNull().default('LOT_SNAPSHOT'),
-  rateExplain: text('rate_explain').notNull().default(''),
-  grossWage: numeric('gross_wage', { precision: 12, scale: 2 }).notNull(),
-  status: text('status').notNull().default('COMPLETED'),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-});
+export const productionEntries = pgTable(
+  'production_entries',
+  {
+    id: text('id').primaryKey(),
+    companyId: text('company_id')
+      .references(() => companies.id, { onDelete: 'cascade' })
+      .notNull(),
+    lotId: text('lot_id')
+      .references(() => lots.id, { onDelete: 'cascade' })
+      .notNull(),
+    stage: text('stage').notNull(), // CUTTING | PRINTING | STITCHING | PACKING
+    workerId: text('worker_id')
+      .references(() => workers.id)
+      .notNull(),
+    sizeCode: text('size_code').notNull().default('ALL'),
+    assignedQty: integer('assigned_qty').notNull(),
+    acceptedQty: integer('accepted_qty').notNull(),
+    alterationQty: integer('alteration_qty').notNull().default(0),
+    defectiveQty: integer('defective_qty').notNull().default(0),
+    eligibleQty: integer('eligible_qty').notNull(),
+    rateApplied: numeric('rate_applied', { precision: 12, scale: 4 }).notNull(),
+    rateBasis: text('rate_basis').notNull(),
+    rateSource: text('rate_source').notNull().default('LOT_SNAPSHOT'),
+    rateExplain: text('rate_explain').notNull().default(''),
+    grossWage: numeric('gross_wage', { precision: 12, scale: 2 }).notNull(),
+    status: text('status').notNull().default('COMPLETED'), // COMPLETED | REVERSED
+    reversedAt: timestamp('reversed_at', { withTimezone: true }),
+    reversalReason: text('reversal_reason'),
+    reversedByUserId: integer('reversed_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('production_entries_company_lot_stage_idx').on(t.companyId, t.lotId, t.stage),
+    check('prod_entries_assigned_positive_check', sql`${t.assignedQty} > 0`),
+    check('prod_entries_qtys_nonneg_check', sql`${t.acceptedQty} >= 0 AND ${t.alterationQty} >= 0 AND ${t.defectiveQty} >= 0 AND ${t.eligibleQty} >= 0`),
+  ]
+);
 
-export const packingSplitEntries = pgTable('packing_split_entries', {
-  id: text('id').primaryKey(),
-  companyId: text('company_id')
-    .references(() => companies.id, { onDelete: 'cascade' })
-    .notNull(),
-  lotId: text('lot_id')
-    .references(() => lots.id, { onDelete: 'cascade' })
-    .notNull(),
-  productionEntryId: text('production_entry_id')
-    .references(() => productionEntries.id, { onDelete: 'cascade' })
-    .notNull(),
-  packerId: text('packer_id')
-    .references(() => workers.id)
-    .notNull(),
-  stitcherId: text('stitcher_id').references(() => workers.id),
-  sizeCode: text('size_code').notNull().default('ALL'),
-  inputQty: integer('input_qty').notNull(),
-  acceptedQty: integer('accepted_qty').notNull(),
-  alterationQty: integer('alteration_qty').notNull().default(0),
-  defectiveQty: integer('defective_qty').notNull().default(0),
-  alterationReason: text('alteration_reason').notNull().default(''),
-  defectReason: text('defect_reason').notNull().default(''),
-  defectPenaltyRuleId: text('defect_penalty_rule_id').references(() => defectPenaltyRules.id, { onDelete: 'set null' }),
-  defectPenaltyAmount: numeric('defect_penalty_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
-  packerWage: numeric('packer_wage', { precision: 12, scale: 2 }).notNull(),
-  rateApplied: numeric('rate_applied', { precision: 12, scale: 4 }).notNull(),
-  rateSource: text('rate_source').notNull().default('LOT_SNAPSHOT'),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-});
+export const packingSplitEntries = pgTable(
+  'packing_split_entries',
+  {
+    id: text('id').primaryKey(),
+    companyId: text('company_id')
+      .references(() => companies.id, { onDelete: 'cascade' })
+      .notNull(),
+    lotId: text('lot_id')
+      .references(() => lots.id, { onDelete: 'cascade' })
+      .notNull(),
+    productionEntryId: text('production_entry_id')
+      .references(() => productionEntries.id, { onDelete: 'cascade' })
+      .notNull(),
+    packerId: text('packer_id')
+      .references(() => workers.id)
+      .notNull(),
+    stitcherId: text('stitcher_id').references(() => workers.id),
+    sizeCode: text('size_code').notNull().default('ALL'),
+    inputQty: integer('input_qty').notNull(),
+    acceptedQty: integer('accepted_qty').notNull(),
+    alterationQty: integer('alteration_qty').notNull().default(0),
+    defectiveQty: integer('defective_qty').notNull().default(0),
+    alterationReason: text('alteration_reason').notNull().default(''),
+    defectReason: text('defect_reason').notNull().default(''),
+    defectPenaltyRuleId: text('defect_penalty_rule_id').references(() => defectPenaltyRules.id, { onDelete: 'set null' }),
+    defectPenaltyAmount: numeric('defect_penalty_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
+    packerWage: numeric('packer_wage', { precision: 12, scale: 2 }).notNull(),
+    rateApplied: numeric('rate_applied', { precision: 12, scale: 4 }).notNull(),
+    rateSource: text('rate_source').notNull().default('LOT_SNAPSHOT'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    check(
+      'packing_split_3way_check',
+      sql`${t.acceptedQty} + ${t.alterationQty} + ${t.defectiveQty} = ${t.inputQty}`
+    ),
+  ]
+);
 
 // ---------------------------------------------------------------------------
 // 5. PACKER PIECE BALANCE, ALTERATIONS & DEFECTS
 // ---------------------------------------------------------------------------
-export const packerPieceBalances = pgTable('packer_piece_balances', {
-  id: text('id').primaryKey(),
-  companyId: text('company_id')
-    .references(() => companies.id, { onDelete: 'cascade' })
-    .notNull(),
-  packerId: text('packer_id')
-    .references(() => workers.id)
-    .notNull(),
-  lotId: text('lot_id')
-    .references(() => lots.id, { onDelete: 'cascade' })
-    .notNull(),
-  productId: text('product_id')
-    .references(() => products.id)
-    .notNull(),
-  originalStitcherId: text('original_stitcher_id').references(() => workers.id),
-  sizeCode: text('size_code').notNull().default('ALL'),
-  initialQty: integer('initial_qty').notNull(),
-  reconciledQty: integer('reconciled_qty').notNull().default(0),
-  outstandingQty: integer('outstanding_qty').notNull(),
-  status: text('status').notNull().default('OPEN'), // OPEN | PARTIALLY_RECONCILED | RECONCILED
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-});
+export const packerPieceBalances = pgTable(
+  'packer_piece_balances',
+  {
+    id: text('id').primaryKey(),
+    companyId: text('company_id')
+      .references(() => companies.id, { onDelete: 'cascade' })
+      .notNull(),
+    packerId: text('packer_id')
+      .references(() => workers.id)
+      .notNull(),
+    lotId: text('lot_id')
+      .references(() => lots.id, { onDelete: 'cascade' })
+      .notNull(),
+    productId: text('product_id')
+      .references(() => products.id)
+      .notNull(),
+    packingSplitEntryId: text('packing_split_entry_id').references(() => packingSplitEntries.id, { onDelete: 'set null' }),
+    originalStitcherId: text('original_stitcher_id').references(() => workers.id),
+    sizeCode: text('size_code').notNull().default('ALL'),
+    initialQty: integer('initial_qty').notNull(),
+    reconciledQty: integer('reconciled_qty').notNull().default(0),
+    outstandingQty: integer('outstanding_qty').notNull(),
+    status: text('status').notNull().default('OPEN'), // OPEN | PARTIALLY_RECONCILED | RECONCILED
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('packer_balances_company_packer_status_idx').on(t.companyId, t.packerId, t.status),
+    check('packer_balance_initial_pos_check', sql`${t.initialQty} > 0`),
+    check('packer_balance_qtys_nonneg_check', sql`${t.reconciledQty} >= 0 AND ${t.outstandingQty} >= 0`),
+    check('packer_balance_sum_check', sql`${t.reconciledQty} + ${t.outstandingQty} = ${t.initialQty}`),
+  ]
+);
 
 export const packerReconciliations = pgTable('packer_reconciliations', {
   id: text('id').primaryKey(),
@@ -485,6 +530,7 @@ export const packerReconciliations = pgTable('packer_reconciliations', {
   balanceId: text('balance_id')
     .references(() => packerPieceBalances.id, { onDelete: 'cascade' })
     .notNull(),
+  alterationId: text('alteration_id').references((): AnyPgColumn => alterations.id, { onDelete: 'set null' }),
   packerId: text('packer_id')
     .references(() => workers.id)
     .notNull(),
@@ -497,32 +543,42 @@ export const packerReconciliations = pgTable('packer_reconciliations', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
-export const alterations = pgTable('alterations', {
-  id: text('id').primaryKey(),
-  companyId: text('company_id')
-    .references(() => companies.id, { onDelete: 'cascade' })
-    .notNull(),
-  lotId: text('lot_id')
-    .references(() => lots.id, { onDelete: 'cascade' })
-    .notNull(),
-  productId: text('product_id')
-    .references(() => products.id)
-    .notNull(),
-  sourceBalanceId: text('source_balance_id').references(() => packerPieceBalances.id, { onDelete: 'set null' }),
-  packerId: text('packer_id')
-    .references(() => workers.id)
-    .notNull(),
-  originalStitcherId: text('original_stitcher_id').references(() => workers.id),
-  alterationWorkerId: text('alteration_worker_id').references(() => workers.id),
-  sizeCode: text('size_code').notNull().default('ALL'),
-  qty: integer('qty').notNull(),
-  returnedQty: integer('returned_qty').notNull().default(0),
-  reason: text('reason').notNull().default(''),
-  alterationRateSnapshot: numeric('alteration_rate_snapshot', { precision: 12, scale: 4 }).notNull().default('0.0000'),
-  status: text('status').notNull().default('PENDING'), // PENDING | IN_STITCHING | PARTIALLY_RETURNED | CORRECTED_RETURNED
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-});
+export const alterations = pgTable(
+  'alterations',
+  {
+    id: text('id').primaryKey(),
+    companyId: text('company_id')
+      .references(() => companies.id, { onDelete: 'cascade' })
+      .notNull(),
+    lotId: text('lot_id')
+      .references(() => lots.id, { onDelete: 'cascade' })
+      .notNull(),
+    productId: text('product_id')
+      .references(() => products.id)
+      .notNull(),
+    packingSplitEntryId: text('packing_split_entry_id').references(() => packingSplitEntries.id, { onDelete: 'set null' }),
+    sourceBalanceId: text('source_balance_id').references(() => packerPieceBalances.id, { onDelete: 'set null' }),
+    packerId: text('packer_id')
+      .references(() => workers.id)
+      .notNull(),
+    originalStitcherId: text('original_stitcher_id').references(() => workers.id),
+    alterationWorkerId: text('alteration_worker_id').references(() => workers.id),
+    sizeCode: text('size_code').notNull().default('ALL'),
+    qty: integer('qty').notNull(),
+    returnedQty: integer('returned_qty').notNull().default(0),
+    reason: text('reason').notNull().default(''),
+    alterationRateSnapshot: numeric('alteration_rate_snapshot', { precision: 12, scale: 4 }).notNull().default('0.0000'),
+    alterationRateBasisSnapshot: text('alteration_rate_basis_snapshot').notNull().default('PER_DOZEN'),
+    status: text('status').notNull().default('PENDING'), // PENDING | IN_STITCHING | PARTIALLY_RETURNED | CORRECTED_RETURNED
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('alterations_company_lot_status_idx').on(t.companyId, t.lotId, t.status),
+    check('alterations_qty_positive_check', sql`${t.qty} > 0`),
+    check('alterations_returned_bounds_check', sql`${t.returnedQty} >= 0 AND ${t.returnedQty} <= ${t.qty}`),
+  ]
+);
 
 export const defects = pgTable('defects', {
   id: text('id').primaryKey(),
@@ -535,6 +591,8 @@ export const defects = pgTable('defects', {
   productId: text('product_id')
     .references(() => products.id)
     .notNull(),
+  productionEntryId: text('production_entry_id').references(() => productionEntries.id, { onDelete: 'set null' }),
+  packingSplitEntryId: text('packing_split_entry_id').references(() => packingSplitEntries.id, { onDelete: 'set null' }),
   stage: text('stage').notNull(),
   workerId: text('worker_id')
     .references(() => workers.id)
@@ -544,6 +602,8 @@ export const defects = pgTable('defects', {
   defectType: text('defect_type').notNull(),
   penaltyRuleId: text('penalty_rule_id').references(() => defectPenaltyRules.id, { onDelete: 'set null' }),
   penaltyAmount: numeric('penalty_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  actualDeductedAmount: numeric('actual_deducted_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  attributionStatus: text('attribution_status').notNull().default('NO_PENALTY'), // NO_PENALTY | APPLIED | CAPPED_AT_UNPAID | UNATTRIBUTED
   status: text('status').notNull().default('LOGGED'),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
@@ -551,42 +611,52 @@ export const defects = pgTable('defects', {
 // ---------------------------------------------------------------------------
 // 6. WORKER EARNINGS LEDGER, HOLDS, ADVANCES & PAYMENTS
 // ---------------------------------------------------------------------------
-export const workerEarningsLedger = pgTable('worker_earnings_ledger', {
-  id: text('id').primaryKey(),
-  companyId: text('company_id')
-    .references(() => companies.id, { onDelete: 'cascade' })
-    .notNull(),
-  lotId: text('lot_id')
-    .references(() => lots.id, { onDelete: 'cascade' })
-    .notNull(),
-  productId: text('product_id')
-    .references(() => products.id)
-    .notNull(),
-  workerId: text('worker_id')
-    .references(() => workers.id)
-    .notNull(),
-  assignmentId: text('assignment_id'),
-  stage: text('stage').notNull(),
-  sourceType: text('source_type').notNull().default('STAGE_OUTPUT'), // STAGE_OUTPUT | ALTERATION_RETURN
-  sizeCode: text('size_code').notNull().default('ALL'),
-  qty: integer('qty').notNull(),
-  rateBasis: text('rate_basis').notNull(),
-  rateSnapshot: numeric('rate_snapshot', { precision: 12, scale: 4 }).notNull(),
-  rateSource: text('rate_source').notNull().default('LOT_SNAPSHOT'),
-  rateExplain: text('rate_explain').notNull().default(''),
-  grossAmount: numeric('gross_amount', { precision: 12, scale: 2 }).notNull(),
-  penaltyAmount: numeric('penalty_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
-  netAmount: numeric('net_amount', { precision: 12, scale: 2 }).notNull(),
-  perPieceHeldAmount: numeric('per_piece_held_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
-  perLotHeldAmount: numeric('per_lot_held_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
-  heldAmount: numeric('held_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
-  payableAmount: numeric('payable_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
-  paidAmount: numeric('paid_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
-  holdPolicySnapshot: jsonb('hold_policy_snapshot').$type<Record<string, unknown>>().notNull().default({}),
-  status: text('status').notNull().default('PAYABLE'), // ON_HOLD | PAYABLE | PARTIALLY_PAID | PAID | REVERSED
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-});
+export const workerEarningsLedger = pgTable(
+  'worker_earnings_ledger',
+  {
+    id: text('id').primaryKey(),
+    companyId: text('company_id')
+      .references(() => companies.id, { onDelete: 'cascade' })
+      .notNull(),
+    lotId: text('lot_id')
+      .references(() => lots.id, { onDelete: 'cascade' })
+      .notNull(),
+    productId: text('product_id')
+      .references(() => products.id)
+      .notNull(),
+    workerId: text('worker_id')
+      .references(() => workers.id)
+      .notNull(),
+    assignmentId: text('assignment_id'),
+    productionEntryId: text('production_entry_id').references(() => productionEntries.id, { onDelete: 'set null' }),
+    alterationId: text('alteration_id').references(() => alterations.id, { onDelete: 'set null' }),
+    stage: text('stage').notNull(),
+    sourceType: text('source_type').notNull().default('STAGE_OUTPUT'), // STAGE_OUTPUT | ALTERATION_RETURN
+    sizeCode: text('size_code').notNull().default('ALL'),
+    qty: integer('qty').notNull(),
+    rateBasis: text('rate_basis').notNull(),
+    rateSnapshot: numeric('rate_snapshot', { precision: 12, scale: 4 }).notNull(),
+    rateSource: text('rate_source').notNull().default('LOT_SNAPSHOT'),
+    rateExplain: text('rate_explain').notNull().default(''),
+    grossAmount: numeric('gross_amount', { precision: 12, scale: 2 }).notNull(),
+    penaltyAmount: numeric('penalty_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
+    netAmount: numeric('net_amount', { precision: 12, scale: 2 }).notNull(),
+    perPieceHeldAmount: numeric('per_piece_held_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
+    perLotHeldAmount: numeric('per_lot_held_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
+    heldAmount: numeric('held_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
+    payableAmount: numeric('payable_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
+    paidAmount: numeric('paid_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
+    holdPolicySnapshot: jsonb('hold_policy_snapshot').$type<Record<string, unknown>>().notNull().default({}),
+    status: text('status').notNull().default('PAYABLE'), // ON_HOLD | PAYABLE | PARTIALLY_PAID | PAID | REVERSED
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('earnings_company_worker_status_idx').on(t.companyId, t.workerId, t.status),
+    check('earnings_qty_positive_check', sql`${t.qty} > 0`),
+    check('earnings_amounts_nonneg_check', sql`${t.grossAmount} >= 0 AND ${t.heldAmount} >= 0 AND ${t.paidAmount} >= 0`),
+  ]
+);
 
 export const workerLotHolds = pgTable(
   'worker_lot_holds',
@@ -626,46 +696,85 @@ export const workerLotHolds = pgTable(
   (t) => [uniqueIndex('worker_lot_holds_lot_worker_idx').on(t.lotId, t.workerId)]
 );
 
-export const workerAdvances = pgTable('worker_advances', {
-  id: text('id').primaryKey(),
-  companyId: text('company_id')
-    .references(() => companies.id, { onDelete: 'cascade' })
-    .notNull(),
-  workerId: text('worker_id')
-    .references(() => workers.id, { onDelete: 'cascade' })
-    .notNull(),
-  amount: numeric('amount', { precision: 12, scale: 2 }).notNull(),
-  recoveredAmount: numeric('recovered_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
-  remainingAmount: numeric('remaining_amount', { precision: 12, scale: 2 }).notNull(),
-  paymentMode: text('payment_mode').notNull().default('Cash'),
-  reference: text('reference').notNull().default(''),
-  note: text('note').notNull().default(''),
-  advanceDate: timestamp('advance_date', { withTimezone: true }).notNull().defaultNow(),
-  status: text('status').notNull().default('OPEN'), // OPEN | PARTIALLY_RECOVERED | RECOVERED
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-});
+export const workerAdvances = pgTable(
+  'worker_advances',
+  {
+    id: text('id').primaryKey(),
+    companyId: text('company_id')
+      .references(() => companies.id, { onDelete: 'cascade' })
+      .notNull(),
+    workerId: text('worker_id')
+      .references(() => workers.id, { onDelete: 'cascade' })
+      .notNull(),
+    amount: numeric('amount', { precision: 12, scale: 2 }).notNull(),
+    recoveredAmount: numeric('recovered_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
+    remainingAmount: numeric('remaining_amount', { precision: 12, scale: 2 }).notNull(),
+    paymentMode: text('payment_mode').notNull().default('Cash'),
+    reference: text('reference').notNull().default(''),
+    note: text('note').notNull().default(''),
+    advanceDate: timestamp('advance_date', { withTimezone: true }).notNull().defaultNow(),
+    status: text('status').notNull().default('OPEN'), // OPEN | PARTIALLY_RECOVERED | RECOVERED | REVERSED
+    reversedAt: timestamp('reversed_at', { withTimezone: true }),
+    reversalReason: text('reversal_reason'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    check('advances_amount_positive_check', sql`${t.amount} > 0`),
+    check('advances_recovery_nonneg_check', sql`${t.recoveredAmount} >= 0 AND ${t.remainingAmount} >= 0`),
+  ]
+);
 
-export const workerPayments = pgTable('worker_payments', {
-  id: text('id').primaryKey(),
-  companyId: text('company_id')
-    .references(() => companies.id, { onDelete: 'cascade' })
-    .notNull(),
-  workerId: text('worker_id')
-    .references(() => workers.id, { onDelete: 'cascade' })
-    .notNull(),
-  totalPaid: numeric('total_paid', { precision: 12, scale: 2 }).notNull(),
-  advanceRecovered: numeric('advance_recovered', { precision: 12, scale: 2 }).notNull().default('0.00'),
-  grossSettled: numeric('gross_settled', { precision: 12, scale: 2 }).notNull(),
-  maxRecoveryCapApplied: numeric('max_recovery_cap_applied', { precision: 5, scale: 2 }).notNull().default('50.00'),
-  paymentMode: text('payment_mode').notNull().default('Cash'),
-  reference: text('reference').notNull().default(''),
-  note: text('note').notNull().default(''),
-  paymentDate: timestamp('payment_date', { withTimezone: true }).notNull().defaultNow(),
-  allocations: jsonb('allocations').$type<Array<{ earning_id: string; settled: number }>>().notNull().default([]),
-  syncStatus: text('sync_status').notNull().default('SETTLED'),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-});
+export const workerPayments = pgTable(
+  'worker_payments',
+  {
+    id: text('id').primaryKey(),
+    companyId: text('company_id')
+      .references(() => companies.id, { onDelete: 'cascade' })
+      .notNull(),
+    workerId: text('worker_id')
+      .references(() => workers.id, { onDelete: 'cascade' })
+      .notNull(),
+    totalPaid: numeric('total_paid', { precision: 12, scale: 2 }).notNull(),
+    advanceRecovered: numeric('advance_recovered', { precision: 12, scale: 2 }).notNull().default('0.00'),
+    grossSettled: numeric('gross_settled', { precision: 12, scale: 2 }).notNull(),
+    maxRecoveryCapApplied: numeric('max_recovery_cap_applied', { precision: 5, scale: 2 }).notNull().default('50.00'),
+    paymentMode: text('payment_mode').notNull().default('Cash'),
+    reference: text('reference').notNull().default(''),
+    note: text('note').notNull().default(''),
+    paymentDate: timestamp('payment_date', { withTimezone: true }).notNull().defaultNow(),
+    allocations: jsonb('allocations').$type<Array<{ earning_id: string; settled: number }>>().notNull().default([]),
+    syncStatus: text('sync_status').notNull().default('SETTLED'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    check('payments_amounts_nonneg_check', sql`${t.totalPaid} >= 0 AND ${t.advanceRecovered} >= 0`),
+    check('payments_gross_tieout_check', sql`${t.grossSettled} = ${t.totalPaid} + ${t.advanceRecovered}`),
+  ]
+);
+
+export const workerPaymentAllocations = pgTable(
+  'worker_payment_allocations',
+  {
+    id: text('id').primaryKey(),
+    companyId: text('company_id')
+      .references(() => companies.id, { onDelete: 'cascade' })
+      .notNull(),
+    paymentId: text('payment_id')
+      .references(() => workerPayments.id, { onDelete: 'cascade' })
+      .notNull(),
+    earningId: text('earning_id').references(() => workerEarningsLedger.id, { onDelete: 'set null' }),
+    advanceId: text('advance_id').references(() => workerAdvances.id, { onDelete: 'set null' }),
+    allocationType: text('allocation_type').notNull(), // EARNING | ADVANCE_RECOVERY
+    allocatedAmount: numeric('allocated_amount', { precision: 12, scale: 2 }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('payment_allocations_company_payment_idx').on(t.companyId, t.paymentId),
+    uniqueIndex('payment_allocations_payment_earning_idx').on(t.paymentId, t.earningId),
+    check('payment_alloc_amount_positive_check', sql`${t.allocatedAmount} > 0`),
+  ]
+);
 
 // ---------------------------------------------------------------------------
 // 7. AUDIT LOGS, SECURITY EVENTS & JSON BACKUPS
@@ -706,3 +815,19 @@ export const backupRecords = pgTable('backup_records', {
   createdByUserId: integer('created_by_user_id').references(() => users.id, { onDelete: 'set null' }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
+
+export const idempotencyKeys = pgTable(
+  'idempotency_keys',
+  {
+    id: text('id').primaryKey(),
+    companyId: text('company_id')
+      .references(() => companies.id, { onDelete: 'cascade' })
+      .notNull(),
+    endpoint: text('endpoint').notNull(),
+    key: text('key').notNull(),
+    responseStatus: integer('response_status').notNull(),
+    responseBody: jsonb('response_body').$type<Record<string, unknown>>().notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex('idempotency_company_endpoint_key_idx').on(t.companyId, t.endpoint, t.key)]
+);

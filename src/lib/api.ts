@@ -21,22 +21,27 @@ export class ApiError extends Error {
   }
 }
 
-async function resolveBearerToken(): Promise<string | null> {
-  if (inMemorySessionToken) return inMemorySessionToken;
+async function resolveBearerToken(forceRefresh = false): Promise<string | null> {
   await auth.authStateReady();
   const user = auth.currentUser;
-  if (!user) return null;
-  return user.getIdToken();
+  if (user) {
+    const fresh = await user.getIdToken(forceRefresh);
+    inMemorySessionToken = fresh;
+    return fresh;
+  }
+  return inMemorySessionToken;
 }
 
 export async function apiRequest<T = unknown>(
   path: string,
-  options: { method?: string; body?: unknown } = {}
+  options: { method?: string; body?: unknown; headers?: Record<string, string> } = {},
+  _retried = false
 ): Promise<T> {
   const headers: Record<string, string> = {
     'X-Requested-With': 'nexus-wlo',
+    ...(options.headers || {}),
   };
-  const token = await resolveBearerToken();
+  const token = await resolveBearerToken(false);
   if (token) {
     headers['Authorization'] = `Bearer ${token}`;
   }
@@ -49,6 +54,31 @@ export async function apiRequest<T = unknown>(
     headers,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
+
+  if (res.status === 401 && !_retried && auth.currentUser) {
+    const refreshed = await resolveBearerToken(true);
+    if (refreshed) {
+      const retryHeaders: Record<string, string> = {
+        ...headers,
+        Authorization: `Bearer ${refreshed}`,
+      };
+      const retryRes = await fetch(`/api/v1${path}`, {
+        method: options.method ?? 'GET',
+        headers: retryHeaders,
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      });
+      const retryData = (await retryRes.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!retryRes.ok) {
+        throw new ApiError(
+          String(retryData.error || `Request failed (${retryRes.status})`),
+          retryRes.status,
+          typeof retryData.code === 'string' ? retryData.code : undefined,
+          retryData
+        );
+      }
+      return retryData as T;
+    }
+  }
 
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
@@ -66,11 +96,20 @@ export async function apiDownloadFile(path: string, fallbackFilename: string): P
   const headers: Record<string, string> = {
     'X-Requested-With': 'nexus-wlo',
   };
-  const token = await resolveBearerToken();
+  const token = await resolveBearerToken(false);
   if (token) {
     headers['Authorization'] = `Bearer ${token}`;
   }
-  const res = await fetch(`/api/v1${path}`, { method: 'GET', headers });
+  let res = await fetch(`/api/v1${path}`, { method: 'GET', headers });
+  if (res.status === 401 && auth.currentUser) {
+    const refreshed = await resolveBearerToken(true);
+    if (refreshed) {
+      res = await fetch(`/api/v1${path}`, {
+        method: 'GET',
+        headers: { ...headers, Authorization: `Bearer ${refreshed}` },
+      });
+    }
+  }
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     throw new ApiError(String(data.error || `Download failed (${res.status})`), res.status);

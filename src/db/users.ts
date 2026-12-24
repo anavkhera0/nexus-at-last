@@ -17,6 +17,9 @@ export function defaultPermissionsForRole(role: CompanyRole): CompanyPermissions
       manageProduction: true,
       manageHolds: true,
       manualReleaseHolds: true,
+      overrideAdvanceRecoveryCap: true,
+      overrideWorkflowWarnings: true,
+      reverseEntries: true,
       managePayments: true,
       manageAdvances: true,
       viewReports: true,
@@ -35,6 +38,9 @@ export function defaultPermissionsForRole(role: CompanyRole): CompanyPermissions
     manageProduction: true,
     manageHolds: false,
     manualReleaseHolds: false,
+    overrideAdvanceRecoveryCap: false,
+    overrideWorkflowWarnings: false,
+    reverseEntries: false,
     managePayments: false,
     manageAdvances: false,
     viewReports: true,
@@ -102,10 +108,23 @@ export async function buildSessionContextForUser(
       is_default: r.company.isDefault ? 1 : 0,
       role,
       membership_status: r.membership.status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
-      permissions: {
-        ...defaultPermissionsForRole(role),
-        ...(r.membership.permissions as Partial<CompanyPermissions>),
-      },
+      permissions: (() => {
+        const merged: CompanyPermissions = {
+          ...defaultPermissionsForRole(role),
+          ...(r.membership.permissions as Partial<CompanyPermissions>),
+        };
+        const isSup =
+          role === 'ADMIN' ||
+          r.company.ownerUserId === userId ||
+          Boolean(userRow.isInstallationOwner) ||
+          Boolean(merged.manualReleaseHolds);
+        return {
+          ...merged,
+          overrideAdvanceRecoveryCap: isSup || Boolean(merged.overrideAdvanceRecoveryCap),
+          overrideWorkflowWarnings: isSup || Boolean(merged.overrideWorkflowWarnings),
+          reverseEntries: isSup || Boolean(merged.reverseEntries),
+        };
+      })(),
       last_accessed_at: r.membership.lastAccessedAt ? r.membership.lastAccessedAt.toISOString() : null,
       created_at: r.company.createdAt.toISOString(),
       archived_at: r.company.archivedAt ? r.company.archivedAt.toISOString() : null,

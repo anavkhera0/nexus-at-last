@@ -1,12 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
-  BarChart3,
   Bell,
-  Boxes,
-  ClipboardList,
-  CreditCard,
-  Database,
   Layers,
   LayoutDashboard,
   LogOut,
@@ -15,33 +10,38 @@ import {
   RefreshCw,
   Search,
   Settings,
+  ShieldCheck,
+  SlidersHorizontal,
   Sun,
   Wallet,
-  Wrench,
   X,
 } from 'lucide-react';
 import { useNexusStore } from '../../hooks/useNexusStore';
 import { useTheme } from '../../hooks/useTheme';
 import { apiRequest } from '../../lib/api';
-import type { AppNavView } from '../../types';
+import {
+  NAV_GROUPS,
+  findNavGroupByView,
+  getNextGroupView,
+  getNextSubTabView,
+  resolveGroupView,
+  shouldIgnoreGlobalArrowNav,
+  type LastTabByGroup,
+  type NavGroupId,
+} from '../../lib/navigation';
 import { ArchivedCompaniesModal } from '../company/ArchivedCompaniesModal';
 import { CompanySwitcher } from '../company/CompanySwitcher';
 import { CreateCompanyWizard } from '../company/CreateCompanyWizard';
 import { Modal } from '../ui/Modal';
 import { ToastStack } from '../ui/Toast';
 
-const NAV_ITEMS: Array<{ id: AppNavView; label: string; icon: React.ComponentType<{ className?: string }> }> = [
-  { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-  { id: 'masters', label: 'Masters', icon: Database },
-  { id: 'lots', label: 'Lots', icon: Layers },
-  { id: 'production', label: 'Production', icon: ClipboardList },
-  { id: 'alteration', label: 'Alteration & Defects', icon: Wrench },
-  { id: 'packer-balance', label: 'Packer Balance', icon: Boxes },
-  { id: 'worker-pay', label: 'Worker Pay', icon: Wallet },
-  { id: 'payroll', label: 'Payroll & Payments', icon: CreditCard },
-  { id: 'reports', label: 'Reports', icon: BarChart3 },
-  { id: 'settings', label: 'Settings', icon: Settings },
-];
+const GROUP_ICONS: Record<NavGroupId, React.ComponentType<{ className?: string }>> = {
+  dashboard: LayoutDashboard,
+  operations: Layers,
+  quality: ShieldCheck,
+  pay: Wallet,
+  admin: SlidersHorizontal,
+};
 
 interface SearchResults {
   products: Array<{ product_id: string; sku: string; product_code?: string; name: string }>;
@@ -69,9 +69,63 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [notifOpen, setNotifOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [notifications, setNotifications] = useState<Array<{ id: string; title: string; detail: string; level: string }>>([]);
+  const [lastTabByGroup, setLastTabByGroup] = useState<LastTabByGroup>({});
   const searchRef = useRef<HTMLDivElement>(null);
   const notifRef = useRef<HTMLDivElement>(null);
   const profileRef = useRef<HTMLDivElement>(null);
+
+  const activeGroupInfo = findNavGroupByView(activeView);
+  const activeGroup = activeGroupInfo.group;
+
+  // Reset remembered sub-tabs when switching company
+  useEffect(() => {
+    setLastTabByGroup({});
+  }, [session?.active_company?.company_id]);
+
+  // Remember the most recently visited sub-tab for each section
+  useEffect(() => {
+    setLastTabByGroup((prev) =>
+      prev[activeGroup.id] === activeView ? prev : { ...prev, [activeGroup.id]: activeView }
+    );
+  }, [activeGroup.id, activeView]);
+
+  // Safe global Arrow-key navigation: Up/Down for 5 sidebar sections, Left/Right for sub-tabs
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const modalOpen = Boolean(document.querySelector('[aria-modal="true"]'));
+      const overlayOpen = Boolean(modalOpen || pendingSwitch || notifOpen || profileOpen || searchResults || mobileNavOpen);
+      if (
+        shouldIgnoreGlobalArrowNav(
+          {
+            key: e.key,
+            defaultPrevented: e.defaultPrevented,
+            ctrlKey: e.ctrlKey,
+            metaKey: e.metaKey,
+            altKey: e.altKey,
+            shiftKey: e.shiftKey,
+            target: e.target instanceof HTMLElement ? e.target : null,
+          },
+          overlayOpen
+        )
+      ) {
+        return;
+      }
+
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        const nextView = getNextGroupView(activeView, lastTabByGroup, e.key === 'ArrowDown' ? 1 : -1);
+        e.preventDefault();
+        setActiveView(nextView);
+      } else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+        const nextView = getNextSubTabView(activeView, e.key === 'ArrowRight' ? 1 : -1);
+        if (nextView) {
+          e.preventDefault();
+          setActiveView(nextView);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeView, lastTabByGroup, setActiveView, pendingSwitch, notifOpen, profileOpen, searchResults, mobileNavOpen]);
 
   useEffect(() => {
     const onOutside = (e: MouseEvent) => {
@@ -128,35 +182,42 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </button>
       </div>
 
-      <nav className="flex-1 overflow-y-auto px-2.5 py-3 space-y-0.5" aria-label="Primary navigation">
-        {NAV_ITEMS.map((item) => {
-          const Icon = item.icon;
-          const active = activeView === item.id;
+      <nav className="flex-1 overflow-y-auto px-2.5 py-3 space-y-1" aria-label="Primary navigation">
+        {NAV_GROUPS.map((group) => {
+          const Icon = GROUP_ICONS[group.id];
+          const active = activeGroup.id === group.id;
           return (
             <button
-              key={item.id}
+              key={group.id}
               type="button"
+              aria-current={active ? 'page' : undefined}
               onClick={() => {
-                setActiveView(item.id);
+                setActiveView(resolveGroupView(group.id, lastTabByGroup));
                 setMobileNavOpen(false);
               }}
-              className={`w-full flex items-center gap-2.5 h-9 px-3 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`w-full flex items-center gap-2.5 h-10 px-3 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 active
                   ? 'bg-[#1f2633] text-[#e6edf3]'
                   : 'text-[#9aa5b4] hover:text-[#e6edf3] hover:bg-[#181d26]'
               }`}
             >
               <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-[#3b82f6]' : 'text-[#6b7685]'}`} />
-              <span className="truncate">{item.label}</span>
+              <span className="truncate">{group.label}</span>
             </button>
           );
         })}
       </nav>
 
-      <div className="p-3 border-t border-[#262d38] text-[11px] text-[#6b7685]">
-        <div className="truncate text-[#9aa5b4] font-medium">{session.active_company?.display_name ?? 'No company'}</div>
-        <div className="mt-0.5 font-mono truncate">
-          {session.active_company?.company_short_code ?? '—'} · {session.active_company?.role ?? '—'}
+      <div className="p-3 border-t border-[#262d38] text-[11px] text-[#6b7685] space-y-2">
+        <div className="hidden md:flex items-center justify-between text-[10px] font-mono text-[#6b7685]">
+          <span>↑↓ Section</span>
+          <span>←→ Tab</span>
+        </div>
+        <div>
+          <div className="truncate text-[#9aa5b4] font-medium">{session.active_company?.display_name ?? 'No company'}</div>
+          <div className="mt-0.5 font-mono truncate">
+            {session.active_company?.company_short_code ?? '—'} · {session.active_company?.role ?? '—'}
+          </div>
         </div>
       </div>
     </>
@@ -368,7 +429,36 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
         {/* Main Scrollable Viewport */}
         <main className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 print:p-0 print:overflow-visible">
-          <div className="max-w-[1440px] mx-auto print:max-w-none">{children}</div>
+          <div className="max-w-[1440px] mx-auto print:max-w-none space-y-5">
+            {activeGroup.tabs.length > 1 && (
+              <div
+                role="tablist"
+                aria-label={`${activeGroup.label} sections`}
+                className="no-print flex items-center gap-1 border-b border-[#262d38] overflow-x-auto"
+              >
+                {activeGroup.tabs.map((tab) => {
+                  const isTabActive = activeView === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={isTabActive}
+                      onClick={() => setActiveView(tab.id)}
+                      className={`px-3.5 py-2.5 text-xs font-medium whitespace-nowrap border-b-2 -mb-px transition-colors shrink-0 ${
+                        isTabActive
+                          ? 'border-[#3b82f6] text-[#e6edf3]'
+                          : 'border-transparent text-[#9aa5b4] hover:text-[#e6edf3]'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            <div>{children}</div>
+          </div>
         </main>
       </div>
 

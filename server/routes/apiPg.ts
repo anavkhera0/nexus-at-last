@@ -14,6 +14,7 @@ import {
   defectPenaltyRules,
   defects,
   holdRuleOverrides,
+  idempotencyKeys,
   lots,
   packerPieceBalances,
   packerReconciliations,
@@ -32,6 +33,7 @@ import {
   workerAdvances,
   workerEarningsLedger,
   workerLotHolds,
+  workerPaymentAllocations,
   workerPayments,
   workers,
 } from '../../src/db/schema.ts';
@@ -41,8 +43,11 @@ import {
   STAGE_CATEGORY_MAP,
   buildLotSnapshot,
   calculateStageWage,
+  computeCappedPenaltyDeduction,
   dec,
+  evaluateStageFlowWarnings,
   getProductOrderedSizes,
+  resolveBaseStageRateFromSnapshot,
   resolveEffectiveStageRate,
   resolveRateFromLotSnapshot,
   round2,
@@ -118,6 +123,59 @@ function serializeCompanySettings(c: typeof companies.$inferSelect) {
     max_advance_recovery_pct: Number(c.maxAdvanceRecoveryPct),
     payment_modes: c.paymentModes,
   };
+}
+
+function hasSupervisorPrivilege(
+  req: PgReq,
+  specificFlag?: 'overrideAdvanceRecoveryCap' | 'overrideWorkflowWarnings' | 'reverseEntries'
+): boolean {
+  const memberRole = String(req.activeMembership?.role ?? '').toUpperCase();
+  const isOwner = req.activeCompanyRow?.ownerUserId === req.dbUser?.id || Boolean(req.dbUser?.isInstallationOwner);
+  const permsRecord = req.permissions as Record<string, boolean> | undefined;
+  return (
+    isOwner ||
+    memberRole === 'OWNER' ||
+    memberRole === 'ADMIN' ||
+    Boolean(req.permissions?.manualReleaseHolds) ||
+    (specificFlag ? Boolean(permsRecord?.[specificFlag]) : false)
+  );
+}
+
+function readIdempotencyKey(req: PgReq): string {
+  const headerKey = req.headers['idempotency-key'];
+  const raw = typeof headerKey === 'string' ? headerKey : typeof req.body?.idempotency_key === 'string' ? req.body.idempotency_key : '';
+  return raw.trim().slice(0, 128);
+}
+
+async function lookupIdempotency(cid: string, endpoint: string, key: string) {
+  if (!key) return null;
+  const [hit] = await db
+    .select()
+    .from(idempotencyKeys)
+    .where(and(eq(idempotencyKeys.companyId, cid), eq(idempotencyKeys.endpoint, endpoint), eq(idempotencyKeys.key, key)));
+  return hit ?? null;
+}
+
+async function storeIdempotency(
+  tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+  cid: string,
+  endpoint: string,
+  key: string,
+  status: number,
+  body: Record<string, unknown>
+) {
+  if (!key) return;
+  await tx
+    .insert(idempotencyKeys)
+    .values({
+      id: genId('idp'),
+      companyId: cid,
+      endpoint,
+      key,
+      responseStatus: status,
+      responseBody: body,
+    })
+    .onConflictDoNothing();
 }
 
 async function logAudit(
@@ -1379,24 +1437,41 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         name: r.name,
         penalty_mode: r.penaltyMode,
         penalty_amount: Number(r.penaltyAmount),
+        default_penalty_rule_id: r.defaultPenaltyRuleId,
         active: r.active ? 1 : 0,
       })),
     });
   }));
   router.post('/reasons', requireAuth, attachDbUser, requireCompany, requirePerm('manageProducts'), asyncRoute(async (req, res) => {
+    const cid = req.activeCompanyId!;
+    const defaultPenaltyRuleId = req.body?.default_penalty_rule_id ? String(req.body.default_penalty_rule_id) : null;
+    if (defaultPenaltyRuleId) {
+      const [rule] = await db.select({ id: defectPenaltyRules.id }).from(defectPenaltyRules).where(and(eq(defectPenaltyRules.companyId, cid), eq(defectPenaltyRules.id, defaultPenaltyRuleId)));
+      if (!rule) return res.status(400).json({ error: 'Default penalty rule not found in active company' });
+    }
     const id = genId('rsn');
     await db.insert(reasonMasters).values({
       id,
-      companyId: req.activeCompanyId!,
+      companyId: cid,
       reasonType: String(req.body?.reason_type || 'ALTERATION'),
       code: String(req.body?.code || 'RSN').toUpperCase(),
       name: String(req.body?.name || '').trim(),
       penaltyMode: String(req.body?.penalty_mode || 'NONE'),
       penaltyAmount: str2(req.body?.penalty_amount || 0),
+      defaultPenaltyRuleId,
     });
     res.status(201).json({ reason_id: id });
   }));
   router.patch('/reasons/:id', requireAuth, attachDbUser, requireCompany, requirePerm('manageProducts'), asyncRoute(async (req, res) => {
+    const cid = req.activeCompanyId!;
+    let defaultPenaltyRuleId: string | null | undefined = undefined;
+    if (req.body && 'default_penalty_rule_id' in req.body) {
+      defaultPenaltyRuleId = req.body.default_penalty_rule_id ? String(req.body.default_penalty_rule_id) : null;
+      if (defaultPenaltyRuleId) {
+        const [rule] = await db.select({ id: defectPenaltyRules.id }).from(defectPenaltyRules).where(and(eq(defectPenaltyRules.companyId, cid), eq(defectPenaltyRules.id, defaultPenaltyRuleId)));
+        if (!rule) return res.status(400).json({ error: 'Default penalty rule not found in active company' });
+      }
+    }
     await db
       .update(reasonMasters)
       .set({
@@ -1404,8 +1479,9 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         code: req.body?.code ? String(req.body.code).toUpperCase() : undefined,
         penaltyMode: req.body?.penalty_mode,
         penaltyAmount: req.body?.penalty_amount !== undefined ? str2(req.body.penalty_amount) : undefined,
+        defaultPenaltyRuleId,
       })
-      .where(and(eq(reasonMasters.companyId, req.activeCompanyId!), eq(reasonMasters.id, req.params.id)));
+      .where(and(eq(reasonMasters.companyId, cid), eq(reasonMasters.id, req.params.id)));
     res.json({ updated: true });
   }));
   router.post('/reasons/:id/toggle-active', requireAuth, attachDbUser, requireCompany, requirePerm('manageProducts'), asyncRoute(async (req, res) => {
@@ -1581,6 +1657,9 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         workflow_inherited: p.workflowInherited ? 1 : 0,
         alteration_hold_enabled: p.altHoldEnabled ? 1 : 0,
         alteration_hold_qty_cap: p.altHoldQtyCap,
+        default_cutter_id: p.defaultCutterId,
+        default_cutter_name: p.defaultCutterId ? wrkMap.get(p.defaultCutterId)?.name || null : null,
+        default_defect_rule_id: p.defaultDefectRuleId,
         notes: p.notes,
         active: p.active ? 1 : 0,
         rates: prRows
@@ -1671,6 +1750,16 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
     }
 
     const wf = normalizeWorkflow(b.workflow, b.printing_applicable !== 0 && b.printing_applicable !== false);
+    const defaultCutterId = b.default_cutter_id ? String(b.default_cutter_id) : null;
+    const defaultDefectRuleId = b.default_defect_rule_id ? String(b.default_defect_rule_id) : null;
+    if (defaultCutterId) {
+      const [c] = await db.select({ id: workers.id }).from(workers).where(and(eq(workers.companyId, cid), eq(workers.id, defaultCutterId)));
+      if (!c) return res.status(400).json({ error: 'Default cutter not found in active company' });
+    }
+    if (defaultDefectRuleId) {
+      const [r] = await db.select({ id: defectPenaltyRules.id }).from(defectPenaltyRules).where(and(eq(defectPenaltyRules.companyId, cid), eq(defectPenaltyRules.id, defaultDefectRuleId)));
+      if (!r) return res.status(400).json({ error: 'Default defect penalty rule not found in active company' });
+    }
     const id = genId('prd');
 
     await db.transaction(async (tx) => {
@@ -1697,6 +1786,8 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         workflowInherited: b.workflow_inherited !== 0 && b.workflow_inherited !== false,
         altHoldEnabled: b.alteration_hold_enabled !== 0 && b.alteration_hold_enabled !== false,
         altHoldQtyCap: b.alteration_hold_qty_cap ?? null,
+        defaultCutterId,
+        defaultDefectRuleId,
         notes: String(b.notes || ''),
       });
 
@@ -1756,6 +1847,16 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
     }
 
     const wf = b.workflow ? normalizeWorkflow(b.workflow, b.printing_applicable !== 0) : existing.workflow;
+    const defaultCutterId = 'default_cutter_id' in b ? (b.default_cutter_id ? String(b.default_cutter_id) : null) : existing.defaultCutterId;
+    const defaultDefectRuleId = 'default_defect_rule_id' in b ? (b.default_defect_rule_id ? String(b.default_defect_rule_id) : null) : existing.defaultDefectRuleId;
+    if (defaultCutterId) {
+      const [c] = await db.select({ id: workers.id }).from(workers).where(and(eq(workers.companyId, cid), eq(workers.id, defaultCutterId)));
+      if (!c) return res.status(400).json({ error: 'Default cutter not found in active company' });
+    }
+    if (defaultDefectRuleId) {
+      const [r] = await db.select({ id: defectPenaltyRules.id }).from(defectPenaltyRules).where(and(eq(defectPenaltyRules.companyId, cid), eq(defectPenaltyRules.id, defaultDefectRuleId)));
+      if (!r) return res.status(400).json({ error: 'Default defect penalty rule not found in active company' });
+    }
 
     await db.transaction(async (tx) => {
       await tx
@@ -1779,6 +1880,8 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
           workflowInherited: b.workflow_inherited !== undefined ? Boolean(b.workflow_inherited) : existing.workflowInherited,
           altHoldEnabled: b.alteration_hold_enabled !== undefined ? Boolean(b.alteration_hold_enabled) : existing.altHoldEnabled,
           altHoldQtyCap: b.alteration_hold_qty_cap !== undefined ? b.alteration_hold_qty_cap : existing.altHoldQtyCap,
+          defaultCutterId,
+          defaultDefectRuleId,
           notes: b.notes !== undefined ? String(b.notes) : existing.notes,
           updatedAt: new Date(),
         })
@@ -1949,6 +2052,7 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         primary_category: w.primaryCategory,
         eligible_stages: w.eligibleStages,
         phone: w.phone,
+        preferred_payment_mode: w.preferredPaymentMode,
         cutter_lot_range_start: w.cutterLotRangeStart,
         cutter_lot_range_end: w.cutterLotRangeEnd,
         advance_balance: round2(advBal),
@@ -1993,6 +2097,7 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
       primaryCategory: primaryCat,
       eligibleStages: stages,
       phone: String(b.phone || ''),
+      preferredPaymentMode: b.preferred_payment_mode ? String(b.preferred_payment_mode) : null,
       cutterLotRangeStart: b.cutter_lot_range_start ?? null,
       cutterLotRangeEnd: b.cutter_lot_range_end ?? null,
     });
@@ -2010,6 +2115,7 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         primaryCategory: b.primary_category,
         eligibleStages: Array.isArray(b.eligible_stages) ? b.eligible_stages : undefined,
         phone: b.phone,
+        preferredPaymentMode: 'preferred_payment_mode' in b ? (b.preferred_payment_mode ? String(b.preferred_payment_mode) : null) : undefined,
         cutterLotRangeStart: b.cutter_lot_range_start !== undefined ? b.cutter_lot_range_start : undefined,
         cutterLotRangeEnd: b.cutter_lot_range_end !== undefined ? b.cutter_lot_range_end : undefined,
         updatedAt: new Date(),
@@ -2125,7 +2231,10 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
     const reqStages: ProductionStage[] = (['CUTTING', 'PRINTING', 'STITCHING', 'PACKING'] as ProductionStage[]).filter(
       (s) => wf[s] !== false
     );
-    const entries = await db.select().from(productionEntries).where(eq(productionEntries.lotId, lotRow.id));
+    const entries = await db
+      .select()
+      .from(productionEntries)
+      .where(and(eq(productionEntries.lotId, lotRow.id), ne(productionEntries.status, 'REVERSED')));
     const recorded = new Set(entries.map((e) => e.stage));
     const blockers: string[] = [];
     const missing = reqStages.filter((s) => !recorded.has(s));
@@ -2164,69 +2273,89 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
     const prodMap = new Map(prodRows.map((p) => [p.id, p]));
     const workerMap = new Map(workerRows.map((w) => [w.id, w]));
 
-    const result = await Promise.all(
-      lotRows.map(async (l) => {
-        const prod = prodMap.get(l.productId);
-        const cutter = l.cutterId ? workerMap.get(l.cutterId) : undefined;
-        const gate = await checkCompletionGates(cid, l);
+    const result = lotRows.map((l) => {
+      const prod = prodMap.get(l.productId);
+      const cutter = l.cutterId ? workerMap.get(l.cutterId) : undefined;
+      const lotActiveEntries = entryRows.filter((e) => e.lotId === l.id && e.status !== 'REVERSED');
+      const lotOpenBalances = balRows.filter((b) => b.lotId === l.id);
+      const lotOpenAlts = altRows.filter((a) => a.lotId === l.id);
 
-        return {
-          lot_id: l.id,
-          lot_number: l.lotNumber,
-          product_id: l.productId,
-          product_name: prod?.name || '',
-          product_sku: prod?.sku || '',
-          cutter_id: l.cutterId,
-          cutter_name: cutter?.name || null,
-          cutter_code: cutter?.code || null,
-          cutter_lot_range_start: cutter?.cutterLotRangeStart ?? null,
-          cutter_lot_range_end: cutter?.cutterLotRangeEnd ?? null,
+      // Compute completion gate in memory (eliminates N+1 queries per lot)
+      const wf = l.snapshotMeta?.workflow ?? { CUTTING: true, PRINTING: true, STITCHING: true, PACKING: true };
+      const reqStages: ProductionStage[] = (['CUTTING', 'PRINTING', 'STITCHING', 'PACKING'] as ProductionStage[]).filter(
+        (s) => wf[s] !== false
+      );
+      const recordedStages = new Set(lotActiveEntries.map((e) => e.stage));
+      const blockers: string[] = [];
+      const missing = reqStages.filter((s) => !recordedStages.has(s));
+      if (missing.length > 0) blockers.push(`Missing stage output: ${missing.join(', ')}`);
+      const packerOutstanding = lotOpenBalances.reduce((a, b) => a + b.outstandingQty, 0);
+      if (packerOutstanding > 0) blockers.push(`${packerOutstanding} physical piece(s) outstanding with Packer`);
+      const pendingAlteration = lotOpenAlts.reduce((a, r) => a + Math.max(0, r.qty - r.returnedQty), 0);
+      if (pendingAlteration > 0) blockers.push(`${pendingAlteration} piece(s) pending alteration through Stitching`);
+      const gate = { eligible: blockers.length === 0, blockers };
+
+      return {
+        lot_id: l.id,
+        lot_number: l.lotNumber,
+        product_id: l.productId,
+        product_name: prod?.name || '',
+        product_sku: prod?.sku || '',
+        product_group_id: l.productGroupId ?? prod?.productGroupId ?? null,
+        size_group_id: l.sizeGroupId ?? prod?.sizeGroupId ?? null,
+        default_defect_rule_id: prod?.defaultDefectRuleId ?? null,
+        cutter_id: l.cutterId,
+        cutter_name: cutter?.name || null,
+        cutter_code: cutter?.code || null,
+        cutter_lot_range_start: cutter?.cutterLotRangeStart ?? null,
+        cutter_lot_range_end: cutter?.cutterLotRangeEnd ?? null,
+        printing_applicable: l.snapshotMeta?.printing_applicable ? 1 : 0,
+        workflow: wf,
+        size_group_name: l.snapshotMeta?.size_group_name || prod?.sizeGroupName || '',
+        status: l.status,
+        planned_qty: l.plannedQty,
+        total_pieces: l.totalPieces,
+        total_dozens: Number(l.totalDozens),
+        sizes: l.sizesQty,
+        rate_snapshot: l.snapshotRates,
+        snapshot_meta: {
           printing_applicable: l.snapshotMeta?.printing_applicable ? 1 : 0,
-          workflow: l.snapshotMeta?.workflow ?? { CUTTING: true, PRINTING: true, STITCHING: true, PACKING: true },
-          size_group_name: l.snapshotMeta?.size_group_name || prod?.sizeGroupName || '',
-          status: l.status,
-          planned_qty: l.plannedQty,
-          total_pieces: l.totalPieces,
-          total_dozens: Number(l.totalDozens),
-          sizes: l.sizesQty,
-          rate_snapshot: l.snapshotRates,
-          snapshot_meta: {
-            printing_applicable: l.snapshotMeta?.printing_applicable ? 1 : 0,
-            workflow_json: l.snapshotMeta?.workflow,
-            size_mode: l.snapshotMeta?.size_mode,
-            ordered_sizes: l.snapshotMeta?.ordered_sizes,
-            alteration_hold_enabled: l.snapshotMeta?.alteration_hold_enabled ? 1 : 0,
-            alteration_hold_qty_cap: l.snapshotMeta?.alteration_hold_qty_cap ?? null,
-            size_group_name: l.snapshotMeta?.size_group_name,
-          },
-          assignments: entryRows
-            .filter((e) => e.lotId === l.id)
-            .map((e) => ({
-              assignment_id: e.id,
-              stage: e.stage,
-              worker_id: e.workerId,
-              worker_name: workerMap.get(e.workerId)?.name || '',
-              size_code: e.sizeCode,
-              assigned_qty: e.assignedQty,
-              accepted_qty: e.acceptedQty,
-              alteration_qty: e.alterationQty,
-              defective_qty: e.defectiveQty,
-              eligible_qty: e.eligibleQty,
-              rate_snapshot: Number(e.rateApplied),
-              rate_basis_snapshot: e.rateBasis,
-              gross_wage: Number(e.grossWage),
-              status: e.status,
-            })),
-          packer_outstanding: balRows.filter((b) => b.lotId === l.id).reduce((a, b) => a + b.outstandingQty, 0),
-          pending_alteration: altRows.filter((a) => a.lotId === l.id).reduce((a, r) => a + Math.max(0, r.qty - r.returnedQty), 0),
-          defective_pieces: defRows.filter((d) => d.lotId === l.id).reduce((a, d) => a + d.qty, 0),
-          held_amount: round2(ledgerRows.filter((e) => e.lotId === l.id).reduce((a, e) => a.plus(dec(e.heldAmount)), new Decimal(0))),
-          total_labour_cost: round2(ledgerRows.filter((e) => e.lotId === l.id).reduce((a, e) => a.plus(dec(e.netAmount)), new Decimal(0))),
-          completion_gate: gate,
-          created_at: l.createdAt.toISOString(),
-        };
-      })
-    );
+          workflow_json: l.snapshotMeta?.workflow,
+          size_mode: l.snapshotMeta?.size_mode,
+          ordered_sizes: l.snapshotMeta?.ordered_sizes,
+          alteration_hold_enabled: l.snapshotMeta?.alteration_hold_enabled ? 1 : 0,
+          alteration_hold_qty_cap: l.snapshotMeta?.alteration_hold_qty_cap ?? null,
+          size_group_name: l.snapshotMeta?.size_group_name,
+        },
+        assignments: entryRows
+          .filter((e) => e.lotId === l.id)
+          .map((e) => ({
+            assignment_id: e.id,
+            stage: e.stage,
+            worker_id: e.workerId,
+            worker_name: workerMap.get(e.workerId)?.name || '',
+            size_code: e.sizeCode,
+            assigned_qty: e.assignedQty,
+            accepted_qty: e.acceptedQty,
+            alteration_qty: e.alterationQty,
+            defective_qty: e.defectiveQty,
+            eligible_qty: e.eligibleQty,
+            rate_snapshot: Number(e.rateApplied),
+            rate_basis_snapshot: e.rateBasis,
+            gross_wage: Number(e.grossWage),
+            status: e.status,
+            reversal_reason: e.reversalReason,
+          })),
+        packer_outstanding: packerOutstanding,
+        pending_alteration: pendingAlteration,
+        defective_pieces: defRows.filter((d) => d.lotId === l.id).reduce((a, d) => a + d.qty, 0),
+        held_amount: round2(ledgerRows.filter((e) => e.lotId === l.id).reduce((a, e) => a.plus(dec(e.heldAmount)), new Decimal(0))),
+        total_labour_cost: round2(ledgerRows.filter((e) => e.lotId === l.id).reduce((a, e) => a.plus(dec(e.netAmount)), new Decimal(0))),
+        completion_gate: gate,
+        notes: l.notes,
+        created_at: l.createdAt.toISOString(),
+      };
+    });
 
     res.json({ lots: result });
   }));
@@ -2253,20 +2382,35 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
     const numericMatch = lotNumber.match(/(\d+)$/);
     const lotNumVal = numericMatch ? Number(numericMatch[1]) : null;
 
+    let cutterOverrideUsed = false;
+    const cutterOverrideReason = String(b.override_reason || '').trim();
     if (b.cutter_id) {
       const [cutter] = await db.select().from(workers).where(and(eq(workers.companyId, cid), eq(workers.id, b.cutter_id)));
       if (!cutter) return res.status(404).json({ error: 'Selected Cutter not found' });
-      if (
-        comp.cutterRangeMode === 'STRICT' &&
+      const isOutOfRange =
         lotNumVal !== null &&
         cutter.cutterLotRangeStart !== null &&
         cutter.cutterLotRangeEnd !== null &&
-        (lotNumVal < cutter.cutterLotRangeStart || lotNumVal > cutter.cutterLotRangeEnd)
-      ) {
-        return res.status(422).json({
-          error: `Lot #${lotNumVal} is outside ${cutter.name}'s assigned Cutter range (${cutter.cutterLotRangeStart}-${cutter.cutterLotRangeEnd})`,
-          code: 'CUTTER_RANGE_VIOLATION',
-        });
+        (lotNumVal < cutter.cutterLotRangeStart || lotNumVal > cutter.cutterLotRangeEnd);
+
+      if (comp.cutterRangeMode === 'STRICT' && isOutOfRange) {
+        if (!Boolean(b.allow_override)) {
+          return res.status(422).json({
+            error: `Lot #${lotNumVal} is outside ${cutter.name}'s assigned Cutter range (${cutter.cutterLotRangeStart}-${cutter.cutterLotRangeEnd})`,
+            code: 'CUTTER_RANGE_VIOLATION',
+            can_override: hasSupervisorPrivilege(req, 'overrideWorkflowWarnings'),
+          });
+        }
+        if (!hasSupervisorPrivilege(req, 'overrideWorkflowWarnings')) {
+          return res.status(403).json({
+            error: 'Supervisor permission required to override Cutter range',
+            code: 'OVERRIDE_FORBIDDEN',
+          });
+        }
+        if (!cutterOverrideReason) {
+          return res.status(400).json({ error: 'A written override reason is required for Cutter range override' });
+        }
+        cutterOverrideUsed = true;
       }
     }
 
@@ -2322,6 +2466,8 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         companyId: cid,
         lotNumber,
         productId: prod.id,
+        productGroupId: prod.productGroupId ?? null,
+        sizeGroupId: prod.sizeGroupId ?? null,
         cutterId: b.cutter_id || null,
         plannedQty,
         totalPieces: plannedQty,
@@ -2338,7 +2484,11 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
       }
     });
 
-    await logAudit(cid, req.dbUser!.id, 'CREATE_LOT', 'LOT', id, { lot_number: lotNumber, planned_qty: plannedQty });
+    await logAudit(cid, req.dbUser!.id, cutterOverrideUsed ? 'CUTTER_RANGE_OVERRIDE' : 'CREATE_LOT', 'LOT', id, {
+      lot_number: lotNumber,
+      planned_qty: plannedQty,
+      ...(cutterOverrideUsed ? { override_used: true, override_type: 'CUTTER_RANGE', override_reason: cutterOverrideReason } : {}),
+    });
     res.status(201).json({ lot_id: id, lot_number: lotNumber, total_pieces: plannedQty, total_dozens: round2(totalDozensDec) });
   }));
 
@@ -2407,7 +2557,14 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
       .select({ pe: productionEntries, w: workers })
       .from(productionEntries)
       .innerJoin(workers, eq(productionEntries.workerId, workers.id))
-      .where(and(eq(productionEntries.companyId, cid), eq(productionEntries.lotId, req.params.lotId), eq(productionEntries.stage, 'STITCHING')));
+      .where(
+        and(
+          eq(productionEntries.companyId, cid),
+          eq(productionEntries.lotId, req.params.lotId),
+          eq(productionEntries.stage, 'STITCHING'),
+          ne(productionEntries.status, 'REVERSED')
+        )
+      );
 
     res.json({
       stitchers: entries.map((r) => ({
@@ -2435,6 +2592,14 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
       return res.status(400).json({ error: 'Stage work route supports CUTTING, PRINTING, STITCHING. Use packing-inspection for PACKING.' });
     }
 
+    const idempKey = readIdempotencyKey(req);
+    const idempHit = await lookupIdempotency(cid, 'STAGE_WORK', idempKey);
+    if (idempHit) return res.status(idempHit.responseStatus).json(idempHit.responseBody);
+
+    const allowWarningOverride = Boolean(req.body?.allow_warning_override);
+    const overrideReason = String(req.body?.override_reason || '').trim();
+    const canOverrideWarnings = hasSupervisorPrivilege(req, 'overrideWorkflowWarnings');
+
     const result = await db.transaction(async (tx) => {
       // Lock Lot row for concurrent overrun safety
       await tx.execute(sql`SELECT id FROM lots WHERE id = ${lotId} AND company_id = ${cid} FOR UPDATE`);
@@ -2451,8 +2616,15 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         return { status: 422, body: { error: `${worker.name} is not eligible for ${stage}`, code: 'INELIGIBLE_WORKER_STAGE' } };
       }
 
-      const existingEntries = await tx.select().from(productionEntries).where(and(eq(productionEntries.companyId, cid), eq(productionEntries.lotId, lotId)));
-      const cumStageQty = existingEntries.filter((e) => e.stage === stage).reduce((a, e) => a + e.assignedQty, 0);
+      const existingEntries = await tx
+        .select()
+        .from(productionEntries)
+        .where(and(eq(productionEntries.companyId, cid), eq(productionEntries.lotId, lotId), ne(productionEntries.status, 'REVERSED')));
+      const stageTotals: Partial<Record<ProductionStage, number>> = {};
+      for (const e of existingEntries) {
+        stageTotals[e.stage as ProductionStage] = (stageTotals[e.stage as ProductionStage] ?? 0) + e.assignedQty;
+      }
+      const cumStageQty = stageTotals[stage] ?? 0;
       if (cumStageQty + qty > lot.plannedQty) {
         return {
           status: 422,
@@ -2461,6 +2633,45 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
             code: 'STAGE_QTY_EXCEEDED',
           },
         };
+      }
+
+      const existingSizeStageQty = existingEntries
+        .filter((e) => e.stage === stage && e.sizeCode === sizeCode)
+        .reduce((a, e) => a + e.assignedQty, 0);
+      const warnings = evaluateStageFlowWarnings({
+        stage,
+        qty,
+        sizeCode,
+        workflow: lot.snapshotMeta?.workflow,
+        lotSizes: lot.sizesQty,
+        existingStageTotals: stageTotals,
+        existingSizeStageQty,
+      });
+
+      if (warnings.length > 0) {
+        if (!allowWarningOverride) {
+          return {
+            status: 409,
+            body: {
+              error: warnings.map((w) => w.message).join(' '),
+              code: 'WORKFLOW_WARNING_OVERRIDE_REQUIRED',
+              warnings,
+              can_override: canOverrideWarnings,
+            },
+          };
+        }
+        if (!canOverrideWarnings) {
+          return {
+            status: 403,
+            body: { error: 'Supervisor permission required to override stage-order or size warnings', code: 'OVERRIDE_FORBIDDEN' },
+          };
+        }
+        if (!overrideReason) {
+          return {
+            status: 400,
+            body: { error: 'Written supervisor override reason is required when bypassing workflow warnings' },
+          };
+        }
       }
 
       let snapRate;
@@ -2498,6 +2709,7 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         productId: lot.productId,
         workerId,
         assignmentId: peId,
+        productionEntryId: peId,
         stage,
         sourceType: 'STAGE_OUTPUT',
         sizeCode,
@@ -2511,8 +2723,31 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         payableAmount: str2(grossWage),
       });
 
+      if (warnings.length > 0 && allowWarningOverride) {
+        await tx.insert(companyAuditLogs).values({
+          id: genId('aud'),
+          companyId: cid,
+          actorUserId: req.dbUser!.id,
+          action: 'WORKFLOW_WARNING_OVERRIDE',
+          entityType: 'PRODUCTION_ENTRY',
+          entityId: peId,
+          details: {
+            lot_id: lotId,
+            stage,
+            size_code: sizeCode,
+            qty,
+            override_used: true,
+            override_by_user_id: req.dbUser!.id,
+            override_reason: overrideReason,
+            warnings: warnings.map((w) => ({ code: w.code, message: w.message })),
+          },
+        });
+      }
+
       await recalculateWorkerHolds(tx, cid, lotId);
-      return { status: 201, body: { assignment_id: peId, earning_id: ledgerId, gross_amount: grossWage } };
+      const respBody = { assignment_id: peId, earning_id: ledgerId, gross_amount: grossWage, warnings_overridden: warnings.length };
+      await storeIdempotency(tx, cid, 'STAGE_WORK', idempKey, 201, respBody);
+      return { status: 201, body: respBody };
     });
 
     res.status(result.status).json(result.body);
@@ -2543,6 +2778,14 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
       });
     }
 
+    const idempKey = readIdempotencyKey(req);
+    const idempHit = await lookupIdempotency(cid, 'PACKING_INSPECTION', idempKey);
+    if (idempHit) return res.status(idempHit.responseStatus).json(idempHit.responseBody);
+
+    const allowWarningOverride = Boolean(b.allow_warning_override);
+    const overrideReason = String(b.override_reason || '').trim();
+    const canOverrideWarnings = hasSupervisorPrivilege(req, 'overrideWorkflowWarnings');
+
     const result = await db.transaction(async (tx) => {
       await tx.execute(sql`SELECT id FROM lots WHERE id = ${lotId} AND company_id = ${cid} FOR UPDATE`);
       const [lot] = await tx.select().from(lots).where(and(eq(lots.companyId, cid), eq(lots.id, lotId)));
@@ -2550,12 +2793,19 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
       if (lot.status === 'CLOSED') return { status: 422, body: { error: 'Lot is CLOSED' } };
 
       const [packer] = await tx.select().from(workers).where(and(eq(workers.companyId, cid), eq(workers.id, workerId)));
-      if (!packer || packer.primaryCategory !== 'PACKER') {
-        return { status: 422, body: { error: 'Packing 3-way inspection split requires a PACKER worker', code: 'PACKER_ONLY' } };
+      if (!packer || packer.primaryCategory !== 'PACKER' || !packer.eligibleStages.includes('PACKING')) {
+        return { status: 422, body: { error: 'Packing 3-way inspection split requires an active PACKING-eligible PACKER worker', code: 'PACKER_ONLY' } };
       }
 
-      const existingEntries = await tx.select().from(productionEntries).where(and(eq(productionEntries.companyId, cid), eq(productionEntries.lotId, lotId)));
-      const cumPackingInput = existingEntries.filter((e) => e.stage === 'PACKING').reduce((a, e) => a + e.assignedQty, 0);
+      const existingEntries = await tx
+        .select()
+        .from(productionEntries)
+        .where(and(eq(productionEntries.companyId, cid), eq(productionEntries.lotId, lotId), ne(productionEntries.status, 'REVERSED')));
+      const stageTotals: Partial<Record<ProductionStage, number>> = {};
+      for (const e of existingEntries) {
+        stageTotals[e.stage as ProductionStage] = (stageTotals[e.stage as ProductionStage] ?? 0) + e.assignedQty;
+      }
+      const cumPackingInput = stageTotals.PACKING ?? 0;
       if (cumPackingInput + assignedQty > lot.plannedQty) {
         return {
           status: 422,
@@ -2564,6 +2814,45 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
             code: 'STAGE_QTY_EXCEEDED',
           },
         };
+      }
+
+      const existingSizePackingQty = existingEntries
+        .filter((e) => e.stage === 'PACKING' && e.sizeCode === sizeCode)
+        .reduce((a, e) => a + e.assignedQty, 0);
+      const warnings = evaluateStageFlowWarnings({
+        stage: 'PACKING',
+        qty: assignedQty,
+        sizeCode,
+        workflow: lot.snapshotMeta?.workflow,
+        lotSizes: lot.sizesQty,
+        existingStageTotals: stageTotals,
+        existingSizeStageQty: existingSizePackingQty,
+      });
+
+      if (warnings.length > 0) {
+        if (!allowWarningOverride) {
+          return {
+            status: 409,
+            body: {
+              error: warnings.map((w) => w.message).join(' '),
+              code: 'WORKFLOW_WARNING_OVERRIDE_REQUIRED',
+              warnings,
+              can_override: canOverrideWarnings,
+            },
+          };
+        }
+        if (!canOverrideWarnings) {
+          return {
+            status: 403,
+            body: { error: 'Supervisor permission required to override Packing stage-order or size warnings', code: 'OVERRIDE_FORBIDDEN' },
+          };
+        }
+        if (!overrideReason) {
+          return {
+            status: 400,
+            body: { error: 'Written supervisor override reason is required when bypassing workflow warnings' },
+          };
+        }
       }
 
       let snapRate;
@@ -2636,6 +2925,7 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
           productId: lot.productId,
           workerId,
           assignmentId: peId,
+          productionEntryId: peId,
           stage: 'PACKING',
           sourceType: 'STAGE_OUTPUT',
           sizeCode,
@@ -2651,8 +2941,9 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
       }
 
       if (alterationQty > 0) {
-        const stcSnap = lot.snapshotRates.find((r) => r.stage === 'STITCHING');
-        const altRateSnap = stcSnap?.alteration_rate ?? 0;
+        const stcBaseSnap = resolveBaseStageRateFromSnapshot(lot.snapshotRates, 'STITCHING');
+        const altRateSnap = stcBaseSnap?.alteration_rate ?? 0;
+        const altBasisSnap = stcBaseSnap?.rate_basis === 'PER_PIECE' ? 'PER_PIECE' : stcBaseSnap?.rate_basis === 'PER_LOT' ? 'PER_LOT' : 'PER_DOZEN';
 
         const allocs: Array<{ stitcher_id: string | null; qty: number }> =
           Array.isArray(b.stitcher_allocations) && b.stitcher_allocations.length > 0
@@ -2668,6 +2959,7 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
             packerId: workerId,
             lotId,
             productId: lot.productId,
+            packingSplitEntryId: splitId,
             originalStitcherId: al.stitcher_id,
             sizeCode,
             initialQty: al.qty,
@@ -2680,23 +2972,111 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
             lotId,
             productId: lot.productId,
             sourceBalanceId: balId,
+            packingSplitEntryId: splitId,
             packerId: workerId,
             originalStitcherId: al.stitcher_id,
             sizeCode,
             qty: al.qty,
             reason: String(b.alteration_reason || 'Flagged at Packing 3-way split'),
             alterationRateSnapshot: str4(altRateSnap),
+            alterationRateBasisSnapshot: altBasisSnap,
             status: 'PENDING',
           });
         }
       }
 
       if (defectiveQty > 0) {
+        // Determine stitcher penalty targets (respecting multi-stitcher allocations when present)
+        const allocsForPenalty: Array<{ stitcher_id: string | null; qty: number }> =
+          Array.isArray(b.stitcher_allocations) && b.stitcher_allocations.length > 0
+            ? b.stitcher_allocations.map((a: { stitcher_id: string; qty: number }) => ({ stitcher_id: a.stitcher_id, qty: Number(a.qty) }))
+            : [{ stitcher_id: defaultStitcherId, qty: defectiveQty }];
+
+        let totalActualDeducted = new Decimal(0);
+        let attributionStatus: 'NO_PENALTY' | 'APPLIED' | 'CAPPED_AT_UNPAID' | 'UNATTRIBUTED' = penaltyAmount > 0 ? 'UNATTRIBUTED' : 'NO_PENALTY';
+
+        if (penaltyAmount > 0) {
+          const totalAllocQty = allocsForPenalty.reduce((a, al) => a + Math.max(0, al.qty), 0) || defectiveQty;
+          let remPen = dec(penaltyAmount);
+          let anyApplied = false;
+          let anyCapped = false;
+          let anyUnattributed = false;
+
+          for (let i = 0; i < allocsForPenalty.length; i++) {
+            const al = allocsForPenalty[i];
+            const isLast = i === allocsForPenalty.length - 1;
+            const sharePen = isLast
+              ? Decimal.max(0, remPen)
+              : dec(penaltyAmount).mul(Math.max(0, al.qty)).div(totalAllocQty).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+            remPen = remPen.minus(sharePen);
+
+            if (sharePen.lte(0)) continue;
+            if (!al.stitcher_id) {
+              anyUnattributed = true;
+              continue;
+            }
+
+            const stcRows = await tx
+              .select()
+              .from(workerEarningsLedger)
+              .where(
+                and(
+                  eq(workerEarningsLedger.companyId, cid),
+                  eq(workerEarningsLedger.lotId, lotId),
+                  eq(workerEarningsLedger.workerId, al.stitcher_id),
+                  eq(workerEarningsLedger.stage, 'STITCHING'),
+                  ne(workerEarningsLedger.status, 'REVERSED')
+                )
+              )
+              .orderBy(asc(workerEarningsLedger.createdAt));
+
+            if (stcRows.length === 0) {
+              anyUnattributed = true;
+              continue;
+            }
+
+            let leftToDeduct = sharePen;
+            for (const stcRow of stcRows) {
+              if (leftToDeduct.lte(0)) break;
+              const dedRes = computeCappedPenaltyDeduction({
+                requestedPenalty: leftToDeduct,
+                hasTargetLedgerRow: true,
+                grossAmount: stcRow.grossAmount,
+                currentPenalty: stcRow.penaltyAmount,
+                paidAmount: stcRow.paidAmount,
+              });
+              if (dedRes.actualDeducted > 0) {
+                await tx
+                  .update(workerEarningsLedger)
+                  .set({
+                    penaltyAmount: str2(dedRes.nextPenaltyTotal),
+                    netAmount: str2(dedRes.nextNetAmount),
+                    updatedAt: new Date(),
+                  })
+                  .where(eq(workerEarningsLedger.id, stcRow.id));
+                totalActualDeducted = totalActualDeducted.plus(dedRes.actualDeducted);
+                leftToDeduct = Decimal.max(0, leftToDeduct.minus(dedRes.actualDeducted));
+                anyApplied = true;
+              }
+            }
+            if (leftToDeduct.gt(0.01)) {
+              anyCapped = true;
+            }
+          }
+
+          if (anyCapped) attributionStatus = 'CAPPED_AT_UNPAID';
+          else if (anyApplied && anyUnattributed) attributionStatus = 'CAPPED_AT_UNPAID';
+          else if (anyApplied) attributionStatus = 'APPLIED';
+          else attributionStatus = 'UNATTRIBUTED';
+        }
+
         await tx.insert(defects).values({
           id: genId('def'),
           companyId: cid,
           lotId,
           productId: lot.productId,
+          productionEntryId: peId,
+          packingSplitEntryId: splitId,
           stage: 'PACKING',
           workerId: defaultStitcherId || workerId,
           sizeCode,
@@ -2704,27 +3084,36 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
           defectType: String(b.defect_reason || 'Damaged / Defective Piece'),
           penaltyRuleId: ruleId,
           penaltyAmount: str2(penaltyAmount),
+          actualDeductedAmount: str2(totalActualDeducted),
+          attributionStatus,
         });
+      }
 
-        // Apply defect penalty deduction to original stitcher's ledger if attributable
-        if (penaltyAmount > 0 && defaultStitcherId) {
-          const [stcRow] = await tx
-            .select()
-            .from(workerEarningsLedger)
-            .where(and(eq(workerEarningsLedger.companyId, cid), eq(workerEarningsLedger.lotId, lotId), eq(workerEarningsLedger.workerId, defaultStitcherId), eq(workerEarningsLedger.stage, 'STITCHING')));
-          if (stcRow) {
-            const nextPen = dec(stcRow.penaltyAmount).plus(penaltyAmount);
-            const nextNet = Decimal.max(0, dec(stcRow.grossAmount).minus(nextPen));
-            await tx
-              .update(workerEarningsLedger)
-              .set({ penaltyAmount: str2(nextPen), netAmount: str2(nextNet), updatedAt: new Date() })
-              .where(eq(workerEarningsLedger.id, stcRow.id));
-          }
-        }
+      if (warnings.length > 0 && allowWarningOverride) {
+        await tx.insert(companyAuditLogs).values({
+          id: genId('aud'),
+          companyId: cid,
+          actorUserId: req.dbUser!.id,
+          action: 'WORKFLOW_WARNING_OVERRIDE',
+          entityType: 'PACKING_SPLIT',
+          entityId: splitId,
+          details: {
+            lot_id: lotId,
+            stage: 'PACKING',
+            size_code: sizeCode,
+            assigned_qty: assignedQty,
+            override_used: true,
+            override_by_user_id: req.dbUser!.id,
+            override_reason: overrideReason,
+            warnings: warnings.map((w) => ({ code: w.code, message: w.message })),
+          },
+        });
       }
 
       await recalculateWorkerHolds(tx, cid, lotId);
-      return { status: 201, body: { split_id: splitId, assignment_id: peId, gross_amount: packerWage } };
+      const respBody = { split_id: splitId, assignment_id: peId, gross_amount: packerWage, warnings_overridden: warnings.length };
+      await storeIdempotency(tx, cid, 'PACKING_INSPECTION', idempKey, 201, respBody);
+      return { status: 201, body: respBody };
     });
 
     res.status(result.status).json(result.body);
@@ -2808,22 +3197,36 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
     if (qty <= 0) return res.status(400).json({ error: 'Quantity must exceed zero' });
 
     const id = genId('ppb');
-    await db.transaction(async (tx) => {
+    const outcome = await db.transaction(async (tx) => {
+      const lotId = String(b.lot_id || '');
+      const productId = String(b.product_id || '');
+      const [lot] = await tx.select().from(lots).where(and(eq(lots.companyId, cid), eq(lots.id, lotId)));
+      if (!lot) return { status: 404, body: { error: 'Lot not found in active company', code: 'LOT_NOT_FOUND' } };
+      const [prod] = await tx.select().from(products).where(and(eq(products.companyId, cid), eq(products.id, productId)));
+      if (!prod || lot.productId !== prod.id) {
+        return { status: 422, body: { error: 'Product does not belong to selected Lot in active company', code: 'LOT_PRODUCT_MISMATCH' } };
+      }
+      if (b.original_stitcher_id) {
+        const [st] = await tx.select().from(workers).where(and(eq(workers.companyId, cid), eq(workers.id, String(b.original_stitcher_id))));
+        if (!st) return { status: 404, body: { error: 'Original stitcher not found in active company' } };
+      }
+
       await tx.insert(packerPieceBalances).values({
         id,
         companyId: cid,
         packerId: packer.id,
-        lotId: String(b.lot_id),
-        productId: String(b.product_id),
+        lotId: lot.id,
+        productId: prod.id,
         originalStitcherId: b.original_stitcher_id || null,
         sizeCode: String(b.size_code || 'ALL'),
         initialQty: qty,
         outstandingQty: qty,
         status: 'OPEN',
       });
-      await recalculateWorkerHolds(tx, cid, String(b.lot_id));
+      await recalculateWorkerHolds(tx, cid, lot.id);
+      return { status: 201, body: { balance_id: id } };
     });
-    res.status(201).json({ balance_id: id });
+    res.status(outcome.status).json(outcome.body);
   }));
 
   router.post('/packer-balances/reconcile-fifo', requireAuth, attachDbUser, requireCompany, requirePerm('manageProduction'), asyncRoute(async (req, res) => {
@@ -2912,6 +3315,8 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         qty: d.qty,
         defect_type: d.defectType,
         penalty_amount: Number(d.penaltyAmount),
+        actual_deducted_amount: Number(d.actualDeductedAmount),
+        attribution_status: d.attributionStatus,
         status: d.status,
         created_at: d.createdAt.toISOString(),
       })),
@@ -2942,8 +3347,10 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         qty: a.qty,
         returned_qty: a.returnedQty,
         remaining_qty: Math.max(0, a.qty - a.returnedQty),
+        source_balance_id: a.sourceBalanceId,
         reason: a.reason,
         alteration_rate_snapshot: Number(a.alterationRateSnapshot),
+        alteration_rate_basis_snapshot: a.alterationRateBasisSnapshot || 'PER_DOZEN',
         status: a.status,
       })),
     });
@@ -2953,30 +3360,53 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
     const cid = req.activeCompanyId!;
     const sourceBalId = String(req.body?.source_balance_id || '');
     const qty = Math.floor(Number(req.body?.qty || 0));
-    const [bal] = await db.select().from(packerPieceBalances).where(and(eq(packerPieceBalances.companyId, cid), eq(packerPieceBalances.id, sourceBalId)));
-    if (!bal) return res.status(404).json({ error: 'Packer piece balance not found' });
-    if (qty <= 0 || qty > bal.outstandingQty) {
-      return res.status(422).json({ error: `Alteration quantity must be between 1 and ${bal.outstandingQty}` });
-    }
-    const [lot] = await db.select().from(lots).where(eq(lots.id, bal.lotId));
-    const stcRate = lot?.snapshotRates?.find((r) => r.stage === 'STITCHING');
 
-    const id = genId('alt');
-    await db.insert(alterations).values({
-      id,
-      companyId: cid,
-      lotId: bal.lotId,
-      productId: bal.productId,
-      sourceBalanceId: bal.id,
-      packerId: bal.packerId,
-      originalStitcherId: bal.originalStitcherId,
-      sizeCode: bal.sizeCode,
-      qty,
-      reason: String(req.body?.reason || 'Manual alteration flag'),
-      alterationRateSnapshot: str4(stcRate?.alteration_rate ?? 0),
-      status: 'PENDING',
+    const outcome = await db.transaction(async (tx) => {
+      const [bal] = await tx
+        .select()
+        .from(packerPieceBalances)
+        .where(and(eq(packerPieceBalances.companyId, cid), eq(packerPieceBalances.id, sourceBalId)));
+      if (!bal) return { status: 404, body: { error: 'Packer piece balance not found' } };
+
+      const existingAlts = await tx
+        .select()
+        .from(alterations)
+        .where(and(eq(alterations.companyId, cid), eq(alterations.sourceBalanceId, bal.id), ne(alterations.status, 'CORRECTED_RETURNED')));
+      const alreadyFlagged = existingAlts.reduce((a, r) => a + Math.max(0, r.qty - r.returnedQty), 0);
+      const maxAllowable = Math.max(0, bal.outstandingQty - alreadyFlagged);
+
+      if (qty <= 0 || qty > maxAllowable) {
+        return {
+          status: 422,
+          body: {
+            error: `Alteration quantity must be between 1 and ${maxAllowable} (${alreadyFlagged} pcs already flagged on this balance)`,
+            code: 'ALTERATION_QTY_EXCEEDED',
+          },
+        };
+      }
+      const [lot] = await tx.select().from(lots).where(eq(lots.id, bal.lotId));
+      const stcBaseSnap = lot ? resolveBaseStageRateFromSnapshot(lot.snapshotRates || [], 'STITCHING') : null;
+      const altBasisSnap = stcBaseSnap?.rate_basis === 'PER_PIECE' ? 'PER_PIECE' : stcBaseSnap?.rate_basis === 'PER_LOT' ? 'PER_LOT' : 'PER_DOZEN';
+
+      const id = genId('alt');
+      await tx.insert(alterations).values({
+        id,
+        companyId: cid,
+        lotId: bal.lotId,
+        productId: bal.productId,
+        sourceBalanceId: bal.id,
+        packerId: bal.packerId,
+        originalStitcherId: bal.originalStitcherId,
+        sizeCode: bal.sizeCode,
+        qty,
+        reason: String(req.body?.reason || 'Manual alteration flag'),
+        alterationRateSnapshot: str4(stcBaseSnap?.alteration_rate ?? 0),
+        alterationRateBasisSnapshot: altBasisSnap,
+        status: 'PENDING',
+      });
+      return { status: 201, body: { alteration_id: id } };
     });
-    res.status(201).json({ alteration_id: id });
+    res.status(outcome.status).json(outcome.body);
   }));
 
   router.post('/alterations/:alterationId/assign', requireAuth, attachDbUser, requireCompany, requirePerm('manageProduction'), asyncRoute(async (req, res) => {
@@ -2996,6 +3426,7 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
   router.post('/alterations/:alterationId/return', requireAuth, attachDbUser, requireCompany, requirePerm('manageProduction'), asyncRoute(async (req, res) => {
     const cid = req.activeCompanyId!;
     const returnQty = Math.floor(Number(req.body?.return_qty || 0));
+    const alsoReconcilePacker = Boolean(req.body?.reconcile_packer_balance);
 
     const result = await db.transaction(async (tx) => {
       const [alt] = await tx.select().from(alterations).where(and(eq(alterations.companyId, cid), eq(alterations.id, req.params.alterationId)));
@@ -3010,10 +3441,17 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
 
       await tx.update(alterations).set({ returnedQty: nextReturned, status: nextStatus, updatedAt: new Date() }).where(eq(alterations.id, alt.id));
 
-      // Accrue rework earnings if alteration rate > 0 and a stitching worker handled it
+      // Accrue rework earnings using snapshotted base rate AND exact rate basis
       const altRate = Number(alt.alterationRateSnapshot || 0);
+      const altBasis: RateBasis =
+        alt.alterationRateBasisSnapshot === 'PER_PIECE'
+          ? 'PER_PIECE'
+          : alt.alterationRateBasisSnapshot === 'PER_LOT'
+            ? 'PER_LOT'
+            : 'PER_DOZEN';
       if (altRate > 0 && alt.alterationWorkerId) {
-        const wage = calculateStageWage(returnQty, altRate, 'PER_DOZEN');
+        const wage = calculateStageWage(returnQty, altRate, altBasis);
+        const unitTag = altBasis === 'PER_PIECE' ? 'pc' : altBasis === 'PER_LOT' ? 'lot' : 'doz';
         if (wage > 0) {
           await tx.insert(workerEarningsLedger).values({
             id: genId('wel'),
@@ -3021,14 +3459,15 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
             lotId: alt.lotId,
             productId: alt.productId,
             workerId: alt.alterationWorkerId,
+            alterationId: alt.id,
             stage: 'STITCHING',
             sourceType: 'ALTERATION_RETURN',
             sizeCode: alt.sizeCode,
             qty: returnQty,
-            rateBasis: 'PER_DOZEN',
+            rateBasis: altBasis,
             rateSnapshot: str4(altRate),
             rateSource: 'LOT_SNAPSHOT',
-            rateExplain: `Alteration Rework @ ₹${altRate}/doz`,
+            rateExplain: `Alteration Rework @ ₹${altRate}/${unitTag}`,
             grossAmount: str2(wage),
             netAmount: str2(wage),
             payableAmount: str2(wage),
@@ -3036,11 +3475,133 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         }
       }
 
+      // Optional atomic Packer piece balance reconciliation linked directly to this alteration return
+      let reconciledQty = 0;
+      if (alsoReconcilePacker && alt.sourceBalanceId) {
+        const [bal] = await tx
+          .select()
+          .from(packerPieceBalances)
+          .where(and(eq(packerPieceBalances.companyId, cid), eq(packerPieceBalances.id, alt.sourceBalanceId)));
+        if (bal && bal.outstandingQty > 0) {
+          reconciledQty = Math.min(returnQty, bal.outstandingQty);
+          const nextOut = bal.outstandingQty - reconciledQty;
+          const nextRec = bal.reconciledQty + reconciledQty;
+          await tx
+            .update(packerPieceBalances)
+            .set({
+              outstandingQty: nextOut,
+              reconciledQty: nextRec,
+              status: nextOut === 0 ? 'RECONCILED' : 'PARTIALLY_RECONCILED',
+              updatedAt: new Date(),
+            })
+            .where(eq(packerPieceBalances.id, bal.id));
+          await tx.insert(packerReconciliations).values({
+            id: genId('rec'),
+            companyId: cid,
+            balanceId: bal.id,
+            alterationId: alt.id,
+            packerId: bal.packerId,
+            lotId: bal.lotId,
+            sizeCode: bal.sizeCode,
+            qtyReconciled: reconciledQty,
+            notes: `Auto-reconciled with alteration return (${alt.id})`,
+          });
+        }
+      }
+
       await recalculateWorkerHolds(tx, cid, alt.lotId);
-      return { status: 200, body: { returned_qty: nextReturned, remaining_qty: alt.qty - nextReturned, status: nextStatus } };
+      return {
+        status: 200,
+        body: { returned_qty: nextReturned, remaining_qty: alt.qty - nextReturned, status: nextStatus, reconciled_packer_qty: reconciledQty },
+      };
     });
 
     res.status(result.status).json(result.body);
+  }));
+
+  // Audited Reversal for Production & Packing Entries (Supervisor/Admin only, unpaid entries only)
+  router.post('/production-entries/:entryId/reverse', requireAuth, attachDbUser, requireCompany, asyncRoute(async (req, res) => {
+    const cid = req.activeCompanyId!;
+    const entryId = req.params.entryId;
+    const reason = String(req.body?.reason || '').trim();
+
+    if (!hasSupervisorPrivilege(req, 'reverseEntries')) {
+      return res.status(403).json({ error: 'Supervisor permission required to reverse production entries', code: 'REVERSE_FORBIDDEN' });
+    }
+    if (reason.length < 3) {
+      return res.status(400).json({ error: 'A clear written reversal reason is required' });
+    }
+
+    const outcome = await db.transaction(async (tx) => {
+      const [pe] = await tx
+        .select()
+        .from(productionEntries)
+        .where(and(eq(productionEntries.companyId, cid), eq(productionEntries.id, entryId)));
+      if (!pe) return { status: 404, body: { error: 'Production entry not found' } };
+      if (pe.status === 'REVERSED') return { status: 422, body: { error: 'Entry is already reversed' } };
+
+      const linkedLedger = await tx
+        .select()
+        .from(workerEarningsLedger)
+        .where(and(eq(workerEarningsLedger.companyId, cid), eq(workerEarningsLedger.assignmentId, pe.id)));
+      const anyPaid = linkedLedger.some((e) => dec(e.paidAmount).gt(0));
+      if (anyPaid) {
+        return {
+          status: 422,
+          body: { error: 'Cannot reverse an entry that already has settled payments. Adjust payroll separately.', code: 'ENTRY_ALREADY_PAID' },
+        };
+      }
+
+      if (pe.stage === 'PACKING') {
+        const [split] = await tx
+          .select()
+          .from(packingSplitEntries)
+          .where(and(eq(packingSplitEntries.companyId, cid), eq(packingSplitEntries.productionEntryId, pe.id)));
+        if (split && split.alterationQty > 0) {
+          return {
+            status: 422,
+            body: {
+              error: 'Cannot automatically reverse a packing split that generated open alteration/balance records. Reconcile or clear them first.',
+              code: 'PACKING_HAS_LINKED_ALTERATIONS',
+            },
+          };
+        }
+      }
+
+      await tx
+        .update(productionEntries)
+        .set({ status: 'REVERSED', reversedAt: new Date(), reversalReason: reason, reversedByUserId: req.dbUser!.id })
+        .where(eq(productionEntries.id, pe.id));
+
+      for (const e of linkedLedger) {
+        await tx
+          .update(workerEarningsLedger)
+          .set({
+            status: 'REVERSED',
+            heldAmount: '0.00',
+            perPieceHeldAmount: '0.00',
+            perLotHeldAmount: '0.00',
+            payableAmount: '0.00',
+            updatedAt: new Date(),
+          })
+          .where(eq(workerEarningsLedger.id, e.id));
+      }
+
+      await tx.insert(companyAuditLogs).values({
+        id: genId('aud'),
+        companyId: cid,
+        actorUserId: req.dbUser!.id,
+        action: 'REVERSE_PRODUCTION_ENTRY',
+        entityType: 'PRODUCTION_ENTRY',
+        entityId: pe.id,
+        details: { lot_id: pe.lotId, stage: pe.stage, qty: pe.assignedQty, reason, reversed_earnings: linkedLedger.length },
+      });
+
+      await recalculateWorkerHolds(tx, cid, pe.lotId, `reversed_${pe.id}`);
+      return { status: 200, body: { reversed: true, entry_id: pe.id, reversed_earnings: linkedLedger.length } };
+    });
+
+    res.status(outcome.status).json(outcome.body);
   }));
 
   // =========================================================================
@@ -3153,7 +3714,15 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
       const ledgerRows = await tx
         .select()
         .from(workerEarningsLedger)
-        .where(and(eq(workerEarningsLedger.companyId, cid), eq(workerEarningsLedger.lotId, h.lotId), eq(workerEarningsLedger.workerId, h.workerId)));
+        .where(
+          and(
+            eq(workerEarningsLedger.companyId, cid),
+            eq(workerEarningsLedger.lotId, h.lotId),
+            eq(workerEarningsLedger.workerId, h.workerId),
+            ne(workerEarningsLedger.status, 'REVERSED'),
+            ne(workerEarningsLedger.status, 'PAID')
+          )
+        );
 
       for (const e of ledgerRows) {
         const unpaid = Decimal.max(0, dec(e.netAmount).minus(dec(e.paidAmount)));
@@ -3353,6 +3922,7 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         note: a.note,
         advance_date: a.advanceDate.toISOString(),
         status: a.status,
+        reversal_reason: a.reversalReason || null,
       })),
     });
   }));
@@ -3363,6 +3933,10 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
     const workerId = String(b.worker_id || '');
     const amt = round2(b.amount || 0);
     if (!workerId || amt <= 0) return res.status(400).json({ error: 'Valid worker_id and positive amount required' });
+
+    const idempKey = readIdempotencyKey(req);
+    const idempHit = await lookupIdempotency(cid, 'ADVANCE_CREATE', idempKey);
+    if (idempHit) return res.status(idempHit.responseStatus).json(idempHit.responseBody);
 
     const id = genId('adv');
     await db.transaction(async (tx) => {
@@ -3380,8 +3954,53 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         status: 'OPEN',
       });
       await tx.update(workers).set({ advanceBalance: str2(dec(w.advanceBalance).plus(amt)) }).where(eq(workers.id, workerId));
+      await storeIdempotency(tx, cid, 'ADVANCE_CREATE', idempKey, 201, { advance_id: id });
     });
     res.status(201).json({ advance_id: id });
+  }));
+
+  router.post('/advances/:advanceId/reverse', requireAuth, attachDbUser, requireCompany, asyncRoute(async (req, res) => {
+    const cid = req.activeCompanyId!;
+    const reason = String(req.body?.reason || '').trim();
+    if (!hasSupervisorPrivilege(req, 'reverseEntries')) {
+      return res.status(403).json({ error: 'Supervisor permission required to reverse advances', code: 'REVERSE_FORBIDDEN' });
+    }
+    if (reason.length < 3) {
+      return res.status(400).json({ error: 'Written reversal reason is required' });
+    }
+    const outcome = await db.transaction(async (tx) => {
+      const [adv] = await tx
+        .select()
+        .from(workerAdvances)
+        .where(and(eq(workerAdvances.companyId, cid), eq(workerAdvances.id, req.params.advanceId)));
+      if (!adv) return { status: 404, body: { error: 'Advance not found' } };
+      if (adv.status === 'REVERSED') return { status: 422, body: { error: 'Advance is already reversed' } };
+      if (dec(adv.recoveredAmount).gt(0)) {
+        return { status: 422, body: { error: 'Cannot reverse an advance that has already been partially or fully recovered', code: 'ADVANCE_ALREADY_RECOVERED' } };
+      }
+      await tx
+        .update(workerAdvances)
+        .set({ status: 'REVERSED', remainingAmount: '0.00', reversedAt: new Date(), reversalReason: reason, updatedAt: new Date() })
+        .where(eq(workerAdvances.id, adv.id));
+      const [w] = await tx.select().from(workers).where(eq(workers.id, adv.workerId));
+      if (w) {
+        await tx
+          .update(workers)
+          .set({ advanceBalance: str2(Decimal.max(0, dec(w.advanceBalance).minus(dec(adv.remainingAmount)))) })
+          .where(eq(workers.id, w.id));
+      }
+      await tx.insert(companyAuditLogs).values({
+        id: genId('aud'),
+        companyId: cid,
+        actorUserId: req.dbUser!.id,
+        action: 'REVERSE_ADVANCE',
+        entityType: 'ADVANCE',
+        entityId: adv.id,
+        details: { worker_id: adv.workerId, amount: Number(adv.amount), reason },
+      });
+      return { status: 200, body: { reversed: true, advance_id: adv.id } };
+    });
+    res.status(outcome.status).json(outcome.body);
   }));
 
   router.get('/payments', requireAuth, attachDbUser, requireCompany, asyncRoute(async (req, res) => {
@@ -3418,16 +4037,12 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
     const requestedOverride = Boolean(b.allow_recovery_override);
     const selectedEarningIds: string[] = Array.isArray(b.earning_ids) ? b.earning_ids.map(String) : [];
 
-    // Gate advance recovery cap override with Supervisor / Admin / Owner RBAC
-    const memberRole = String(req.activeMembership?.role ?? '').toUpperCase();
-    const isOwner = req.activeCompanyRow?.ownerUserId === req.dbUser?.id || Boolean(req.dbUser?.isInstallationOwner);
-    const permsRecord = req.permissions as Record<string, boolean> | undefined;
-    const hasOverridePerm =
-      isOwner ||
-      memberRole === 'OWNER' ||
-      memberRole === 'ADMIN' ||
-      Boolean(req.permissions?.manualReleaseHolds) ||
-      Boolean(permsRecord?.overrideAdvanceRecoveryCap);
+    const idempKey = readIdempotencyKey(req);
+    const idempHit = await lookupIdempotency(cid, 'PAYMENT_SETTLE', idempKey);
+    if (idempHit) return res.status(idempHit.responseStatus).json(idempHit.responseBody);
+
+    // Unified Supervisor / Admin / Owner RBAC gate for advance recovery cap override
+    const hasOverridePerm = hasSupervisorPrivilege(req, 'overrideAdvanceRecoveryCap');
 
     if (requestedOverride && !hasOverridePerm) {
       await logSecurityEvent(
@@ -3463,7 +4078,14 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
       const openAdvRows = await tx
         .select()
         .from(workerAdvances)
-        .where(and(eq(workerAdvances.companyId, cid), eq(workerAdvances.workerId, workerId), ne(workerAdvances.status, 'RECOVERED')))
+        .where(
+          and(
+            eq(workerAdvances.companyId, cid),
+            eq(workerAdvances.workerId, workerId),
+            ne(workerAdvances.status, 'RECOVERED'),
+            ne(workerAdvances.status, 'REVERSED')
+          )
+        )
         .orderBy(asc(workerAdvances.advanceDate));
 
       let plan;
@@ -3508,7 +4130,11 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
           .where(eq(workerAdvances.id, advAlloc.advance_id));
       }
 
-      await tx.update(workers).set({ advanceBalance: str2(plan.nextWorkerAdvanceBalance) }).where(eq(workers.id, workerId));
+      const paymentMode = String(b.payment_mode || 'Cash').trim() || 'Cash';
+      await tx
+        .update(workers)
+        .set({ advanceBalance: str2(plan.nextWorkerAdvanceBalance), preferredPaymentMode: paymentMode, updatedAt: new Date() })
+        .where(eq(workers.id, workerId));
 
       const payId = genId('pay');
       await tx.insert(workerPayments).values({
@@ -3519,11 +4145,42 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         advanceRecovered: str2(plan.advanceRecovered),
         grossSettled: str2(plan.grossSettled),
         maxRecoveryCapApplied: comp.maxAdvanceRecoveryPct,
-        paymentMode: String(b.payment_mode || 'Cash'),
+        paymentMode,
         reference: String(b.reference || ''),
         note: String(b.note || ''),
         allocations: plan.earningAllocations.map((a) => ({ earning_id: a.earning_id, settled: a.settled })),
       });
+
+      const allocRowsToInsert: Array<typeof workerPaymentAllocations.$inferInsert> = [];
+      for (const a of plan.earningAllocations) {
+        if (a.settled > 0) {
+          allocRowsToInsert.push({
+            id: genId('wpa'),
+            companyId: cid,
+            paymentId: payId,
+            earningId: a.earning_id,
+            advanceId: null,
+            allocationType: 'EARNING',
+            allocatedAmount: str2(a.settled),
+          });
+        }
+      }
+      for (const a of plan.advanceAllocations) {
+        if (a.recovered > 0) {
+          allocRowsToInsert.push({
+            id: genId('wpa'),
+            companyId: cid,
+            paymentId: payId,
+            earningId: null,
+            advanceId: a.advance_id,
+            allocationType: 'ADVANCE_RECOVERY',
+            allocatedAmount: str2(a.recovered),
+          });
+        }
+      }
+      if (allocRowsToInsert.length > 0) {
+        await tx.insert(workerPaymentAllocations).values(allocRowsToInsert);
+      }
 
       if (allowOverride) {
         await tx.insert(companyAuditLogs).values({
@@ -3546,7 +4203,9 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         });
       }
 
-      return { status: 201, body: { payment_id: payId, settled: plan.grossSettled, ...plan } };
+      const respBody = { payment_id: payId, settled: plan.grossSettled, ...plan };
+      await storeIdempotency(tx, cid, 'PAYMENT_SETTLE', idempKey, 201, respBody);
+      return { status: 201, body: respBody };
     });
 
     res.status(outcome.status).json(outcome.body);
@@ -3622,7 +4281,7 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
 
   async function buildCompanyBackupPayload(cid: string) {
     const [
-      comp, sg, pg, pgr, pt, br, prd, pr, wrk, rsn, dpr, hov, lt, pe, pse, ppb, prc, alt, def, wel, wlh, adv, pay,
+      comp, sg, pg, pgr, pt, br, prd, pr, wrk, rsn, dpr, hov, lt, pe, pse, ppb, prc, alt, def, wel, wlh, adv, pay, wpa,
     ] = await Promise.all([
       db.select().from(companies).where(eq(companies.id, cid)),
       db.select().from(sizeGroups).where(eq(sizeGroups.companyId, cid)),
@@ -3647,6 +4306,7 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
       db.select().from(workerLotHolds).where(eq(workerLotHolds.companyId, cid)),
       db.select().from(workerAdvances).where(eq(workerAdvances.companyId, cid)),
       db.select().from(workerPayments).where(eq(workerPayments.companyId, cid)),
+      db.select().from(workerPaymentAllocations).where(eq(workerPaymentAllocations.companyId, cid)),
     ]);
 
     return {
@@ -3677,6 +4337,7 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         workerLotHolds: wlh,
         workerAdvances: adv,
         workerPayments: pay,
+        workerPaymentAllocations: wpa,
       },
     };
   }
@@ -3776,6 +4437,7 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
       workerLotHolds: z.array(rowRecordSchema).optional().default([]),
       workerAdvances: z.array(rowRecordSchema).optional().default([]),
       workerPayments: z.array(rowRecordSchema).optional().default([]),
+      workerPaymentAllocations: z.array(rowRecordSchema).optional().default([]),
     }),
   });
 
@@ -3811,6 +4473,7 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
       { key: 'workerLotHolds', prefix: 'hld', table: workerLotHolds },
       { key: 'workerAdvances', prefix: 'adv', table: workerAdvances },
       { key: 'workerPayments', prefix: 'pay', table: workerPayments },
+      { key: 'workerPaymentAllocations', prefix: 'wpa', table: workerPaymentAllocations },
     ] as const;
 
     // Detect cross-company restore OR any incoming primary-key collision with another company
@@ -3859,17 +4522,25 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
       'workerId',
       'lotId',
       'cutterId',
+      'defaultCutterId',
+      'defaultDefectRuleId',
+      'defaultPenaltyRuleId',
       'packerId',
       'stitcherId',
       'originalStitcherId',
       'alterationWorkerId',
       'productionEntryId',
+      'packingSplitEntryId',
+      'alterationId',
       'assignmentId',
       'balanceId',
       'sourceBalanceId',
       'defectPenaltyRuleId',
       'penaltyRuleId',
       'reasonId',
+      'paymentId',
+      'earningId',
+      'advanceId',
     ];
 
     const prepareRows = (tableKey: string, rows: Array<Record<string, unknown>> = []) =>
@@ -3923,51 +4594,72 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
 
     await db.transaction(async (tx) => {
       // Clean company operational & master records in dependency order before re-seeding
+      await tx.delete(workerPaymentAllocations).where(eq(workerPaymentAllocations.companyId, cid));
       await tx.delete(workerPayments).where(eq(workerPayments.companyId, cid));
       await tx.delete(workerAdvances).where(eq(workerAdvances.companyId, cid));
       await tx.delete(workerLotHolds).where(eq(workerLotHolds.companyId, cid));
       await tx.delete(workerEarningsLedger).where(eq(workerEarningsLedger.companyId, cid));
       await tx.delete(defects).where(eq(defects.companyId, cid));
-      await tx.delete(alterations).where(eq(alterations.companyId, cid));
       await tx.delete(packerReconciliations).where(eq(packerReconciliations.companyId, cid));
+      await tx.delete(alterations).where(eq(alterations.companyId, cid));
       await tx.delete(packerPieceBalances).where(eq(packerPieceBalances.companyId, cid));
       await tx.delete(packingSplitEntries).where(eq(packingSplitEntries.companyId, cid));
       await tx.delete(productionEntries).where(eq(productionEntries.companyId, cid));
       await tx.delete(lots).where(eq(lots.companyId, cid));
       await tx.delete(holdRuleOverrides).where(eq(holdRuleOverrides.companyId, cid));
-      await tx.delete(defectPenaltyRules).where(eq(defectPenaltyRules.companyId, cid));
       await tx.delete(reasonMasters).where(eq(reasonMasters.companyId, cid));
-      await tx.delete(workers).where(eq(workers.companyId, cid));
+      await tx.delete(defectPenaltyRules).where(eq(defectPenaltyRules.companyId, cid));
       await tx.delete(productRates).where(eq(productRates.companyId, cid));
       await tx.delete(products).where(eq(products.companyId, cid));
+      await tx.delete(workers).where(eq(workers.companyId, cid));
       await tx.delete(brands).where(eq(brands.companyId, cid));
       await tx.delete(productTypes).where(eq(productTypes.companyId, cid));
       await tx.delete(productGroupStageRates).where(eq(productGroupStageRates.companyId, cid));
       await tx.delete(productGroups).where(eq(productGroups.companyId, cid));
       await tx.delete(sizeGroups).where(eq(sizeGroups.companyId, cid));
 
+      const preparedProducts = prepareRows('products', rawTables.products);
+      const preparedReasons = prepareRows('reasonMasters', rawTables.reasonMasters);
+      const deferredProdDefectRules = preparedProducts
+        .filter((p) => typeof p.defaultDefectRuleId === 'string' && p.defaultDefectRuleId)
+        .map((p) => ({ id: String(p.id), ruleId: String(p.defaultDefectRuleId) }));
+      const deferredReasonPenaltyRules = preparedReasons
+        .filter((r) => typeof r.defaultPenaltyRuleId === 'string' && r.defaultPenaltyRuleId)
+        .map((r) => ({ id: String(r.id), ruleId: String(r.defaultPenaltyRuleId) }));
+
       if (rawTables.sizeGroups.length) await tx.insert(sizeGroups).values(prepareRows('sizeGroups', rawTables.sizeGroups) as never);
       if (rawTables.productGroups.length) await tx.insert(productGroups).values(prepareRows('productGroups', rawTables.productGroups) as never);
       if (rawTables.productGroupStageRates.length) await tx.insert(productGroupStageRates).values(prepareRows('productGroupStageRates', rawTables.productGroupStageRates) as never);
       if (rawTables.productTypes.length) await tx.insert(productTypes).values(prepareRows('productTypes', rawTables.productTypes) as never);
       if (rawTables.brands.length) await tx.insert(brands).values(prepareRows('brands', rawTables.brands) as never);
-      if (rawTables.products.length) await tx.insert(products).values(prepareRows('products', rawTables.products) as never);
-      if (rawTables.productRates.length) await tx.insert(productRates).values(prepareRows('productRates', rawTables.productRates) as never);
       if (rawTables.workers.length) await tx.insert(workers).values(prepareRows('workers', rawTables.workers) as never);
-      if (rawTables.reasonMasters.length) await tx.insert(reasonMasters).values(prepareRows('reasonMasters', rawTables.reasonMasters) as never);
+      if (preparedProducts.length) {
+        await tx.insert(products).values(preparedProducts.map((p) => ({ ...p, defaultDefectRuleId: null })) as never);
+      }
+      if (rawTables.productRates.length) await tx.insert(productRates).values(prepareRows('productRates', rawTables.productRates) as never);
+      if (preparedReasons.length) {
+        await tx.insert(reasonMasters).values(preparedReasons.map((r) => ({ ...r, defaultPenaltyRuleId: null })) as never);
+      }
       if (rawTables.defectPenaltyRules.length) await tx.insert(defectPenaltyRules).values(prepareRows('defectPenaltyRules', rawTables.defectPenaltyRules) as never);
+      for (const link of deferredProdDefectRules) {
+        await tx.update(products).set({ defaultDefectRuleId: link.ruleId }).where(and(eq(products.companyId, cid), eq(products.id, link.id)));
+      }
+      for (const link of deferredReasonPenaltyRules) {
+        await tx.update(reasonMasters).set({ defaultPenaltyRuleId: link.ruleId }).where(and(eq(reasonMasters.companyId, cid), eq(reasonMasters.id, link.id)));
+      }
       if (rawTables.holdRuleOverrides.length) await tx.insert(holdRuleOverrides).values(prepareRows('holdRuleOverrides', rawTables.holdRuleOverrides) as never);
       if (rawTables.lots.length) await tx.insert(lots).values(prepareRows('lots', rawTables.lots) as never);
       if (rawTables.productionEntries.length) await tx.insert(productionEntries).values(prepareRows('productionEntries', rawTables.productionEntries) as never);
       if (rawTables.packingSplitEntries.length) await tx.insert(packingSplitEntries).values(prepareRows('packingSplitEntries', rawTables.packingSplitEntries) as never);
       if (rawTables.packerPieceBalances.length) await tx.insert(packerPieceBalances).values(prepareRows('packerPieceBalances', rawTables.packerPieceBalances) as never);
-      if (rawTables.packerReconciliations.length) await tx.insert(packerReconciliations).values(prepareRows('packerReconciliations', rawTables.packerReconciliations) as never);
       if (rawTables.alterations.length) await tx.insert(alterations).values(prepareRows('alterations', rawTables.alterations) as never);
+      if (rawTables.packerReconciliations.length) await tx.insert(packerReconciliations).values(prepareRows('packerReconciliations', rawTables.packerReconciliations) as never);
       if (rawTables.defects.length) await tx.insert(defects).values(prepareRows('defects', rawTables.defects) as never);
       if (rawTables.workerEarningsLedger.length) await tx.insert(workerEarningsLedger).values(prepareRows('workerEarningsLedger', rawTables.workerEarningsLedger) as never);
       if (rawTables.workerLotHolds.length) await tx.insert(workerLotHolds).values(prepareRows('workerLotHolds', rawTables.workerLotHolds) as never);
       if (rawTables.workerAdvances.length) await tx.insert(workerAdvances).values(prepareRows('workerAdvances', rawTables.workerAdvances) as never);
       if (rawTables.workerPayments.length) await tx.insert(workerPayments).values(prepareRows('workerPayments', rawTables.workerPayments) as never);
+      if (rawTables.workerPaymentAllocations.length) await tx.insert(workerPaymentAllocations).values(prepareRows('workerPaymentAllocations', rawTables.workerPaymentAllocations) as never);
     });
 
     return { remapped: needsRemap, remapped_count: idMap.size };

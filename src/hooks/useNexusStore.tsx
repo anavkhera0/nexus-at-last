@@ -1,7 +1,20 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { apiRequest, setSessionToken } from '../lib/api';
-import { auth, logOut, onAuthStateChanged, signInWithGoogle, type User } from '../lib/firebase';
+import { auth, logOut, onIdTokenChanged, signInWithGoogle, type User } from '../lib/firebase';
 import type { AppNavView, AuthorizedCompany, NexusSessionContext } from '../types';
+
+export interface NavigationTarget {
+  view: AppNavView;
+  lotId?: string;
+  lotNumber?: string;
+  workerId?: string;
+  workerName?: string;
+  balanceId?: string;
+  subTab?: string;
+  search?: string;
+  openSnapshot?: boolean;
+  nonce: number;
+}
 
 export interface ToastMessage {
   id: string;
@@ -25,6 +38,9 @@ interface NexusStoreValue {
   connectionError: string | null;
   activeView: AppNavView;
   setActiveView: (view: AppNavView) => void;
+  navigationTarget: NavigationTarget | null;
+  navigateTo: (target: Omit<NavigationTarget, 'nonce'>) => void;
+  clearNavigationTarget: () => void;
   hasUnsavedChanges: boolean;
   setHasUnsavedChanges: (dirty: boolean) => void;
   companyEpoch: number;
@@ -55,12 +71,23 @@ export function NexusProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(false);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [activeView, setActiveView] = useState<AppNavView>('dashboard');
+  const [navigationTarget, setNavigationTarget] = useState<NavigationTarget | null>(null);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
   const [companyEpoch, setCompanyEpoch] = useState(1);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [pendingSwitch, setPendingSwitch] = useState<PendingSwitch | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [archivedModalOpen, setArchivedModalOpen] = useState(false);
+  const activeUidRef = useRef<string | null>(null);
+
+  const navigateTo = useCallback((target: Omit<NavigationTarget, 'nonce'>) => {
+    setNavigationTarget({ ...target, nonce: Date.now() + Math.random() });
+    setActiveView(target.view);
+  }, []);
+
+  const clearNavigationTarget = useCallback(() => {
+    setNavigationTarget(null);
+  }, []);
 
   const notify = useCallback((tone: ToastMessage['tone'], text: string) => {
     const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -101,12 +128,23 @@ export function NexusProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (user) => {
+    const unsub = onIdTokenChanged(auth, (user) => {
       setFirebaseUser(user);
       setAuthReady(true);
       if (user) {
+        if (activeUidRef.current === user.uid) {
+          // Routine hourly ID token refresh for same user — keep UI & open forms intact.
+          void user.getIdToken().then((fresh) => {
+            setSessionToken(fresh);
+          }).catch(() => {
+            // Will retry on next API call via resolveBearerToken(true)
+          });
+          return;
+        }
+        activeUidRef.current = user.uid;
         void reconnectSession();
       } else {
+        activeUidRef.current = null;
         setSessionToken(null);
         setSession(null);
         setConnectionError(null);
@@ -214,6 +252,9 @@ export function NexusProvider({ children }: { children: React.ReactNode }) {
         connectionError,
         activeView,
         setActiveView,
+        navigationTarget,
+        navigateTo,
+        clearNavigationTarget,
         hasUnsavedChanges,
         setHasUnsavedChanges,
         companyEpoch,

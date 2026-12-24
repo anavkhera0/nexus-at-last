@@ -361,11 +361,146 @@ export function resolveRateFromLotSnapshot(
     (params.workerId && size && candidates.find((c) => c.worker_id === params.workerId && c.size_code === size)) ||
     (params.workerId && candidates.find((c) => c.worker_id === params.workerId && !c.size_code)) ||
     (size && candidates.find((c) => !c.worker_id && c.size_code === size)) ||
-    candidates.find((c) => !c.worker_id && !c.size_code) ||
-    candidates[0];
+    candidates.find((c) => !c.worker_id && !c.size_code);
 
   if (!match || match.rate <= 0) {
-    throw new Error(`RATE_NOT_CONFIGURED: Frozen Lot snapshot has no configured rate for ${params.stage}`);
+    throw new Error(
+      `RATE_NOT_CONFIGURED: Frozen Lot snapshot has no base rate for ${params.stage}${size ? ` (size ${size})` : ''}. Configure a stage base rate before logging output.`
+    );
   }
   return match;
 }
+
+/**
+ * Returns strictly the stage-level base snapshot row (never a worker- or size-specific private override).
+ * Used when snapshotting alteration rework rates so one worker's custom rate never leaks to another.
+ */
+export function resolveBaseStageRateFromSnapshot(
+  snapshotRates: SnapshotRateItem[],
+  stage: ProductionStage
+): SnapshotRateItem | null {
+  return snapshotRates.find((r) => r.stage === stage && !r.worker_id && !r.size_code) ?? null;
+}
+
+export interface StageFlowWarning {
+  code: 'STAGE_ORDER_WARNING' | 'SIZE_QTY_EXCEEDED';
+  message: string;
+  upstream_stage?: ProductionStage;
+  upstream_qty?: number;
+  resulting_stage_qty?: number;
+  size_code?: string;
+  size_planned_qty?: number;
+  resulting_size_qty?: number;
+}
+
+/**
+ * Evaluates soft-guard production flow warnings (upstream stage order and per-size planned quantity caps).
+ * Designed for "warn with supervisor override allowed" floor rules.
+ */
+export function evaluateStageFlowWarnings(params: {
+  stage: ProductionStage;
+  qty: number;
+  sizeCode: string;
+  workflow: Partial<ProductWorkflow> | null | undefined;
+  lotSizes: Record<string, number> | null | undefined;
+  existingStageTotals: Partial<Record<ProductionStage, number>>;
+  existingSizeStageQty: number;
+}): StageFlowWarning[] {
+  const warnings: StageFlowWarning[] = [];
+  const wf = params.workflow ?? { CUTTING: true, PRINTING: true, STITCHING: true, PACKING: true };
+  const orderedStages: ProductionStage[] = (['CUTTING', 'PRINTING', 'STITCHING', 'PACKING'] as ProductionStage[]).filter(
+    (s) => s !== 'PRINTING' || wf.PRINTING !== false
+  );
+
+  const currentIdx = orderedStages.indexOf(params.stage);
+  const resultingStageQty = (params.existingStageTotals[params.stage] ?? 0) + params.qty;
+
+  if (currentIdx > 0) {
+    const upstreamStage = orderedStages[currentIdx - 1];
+    const upstreamQty = params.existingStageTotals[upstreamStage] ?? 0;
+    if (resultingStageQty > upstreamQty) {
+      warnings.push({
+        code: 'STAGE_ORDER_WARNING',
+        message: `${params.stage} total (${resultingStageQty} pcs) exceeds ${upstreamStage} output (${upstreamQty} pcs). Supervisor override required to proceed.`,
+        upstream_stage: upstreamStage,
+        upstream_qty: upstreamQty,
+        resulting_stage_qty: resultingStageQty,
+      });
+    }
+  }
+
+  const size = params.sizeCode && params.sizeCode !== 'ALL' ? params.sizeCode : null;
+  if (size && params.lotSizes && Object.prototype.hasOwnProperty.call(params.lotSizes, size)) {
+    const sizePlanned = Number(params.lotSizes[size] ?? 0);
+    const resultingSizeQty = params.existingSizeStageQty + params.qty;
+    if (sizePlanned >= 0 && resultingSizeQty > sizePlanned) {
+      warnings.push({
+        code: 'SIZE_QTY_EXCEEDED',
+        message: `Size ${size} total at ${params.stage} (${resultingSizeQty} pcs) exceeds planned size quantity (${sizePlanned} pcs). Supervisor override required.`,
+        size_code: size,
+        size_planned_qty: sizePlanned,
+        resulting_size_qty: resultingSizeQty,
+      });
+    }
+  }
+
+  return warnings;
+}
+
+export interface CappedPenaltyResult {
+  requestedPenalty: number;
+  actualDeducted: number;
+  nextPenaltyTotal: number;
+  nextNetAmount: number;
+  attributionStatus: 'NO_PENALTY' | 'APPLIED' | 'CAPPED_AT_UNPAID' | 'UNATTRIBUTED';
+}
+
+/**
+ * Computes a safe defect penalty deduction against a ledger row so Net Amount never drops below Paid Amount,
+ * preserving the invariant: Net = Held + Payable + Paid.
+ */
+export function computeCappedPenaltyDeduction(params: {
+  requestedPenalty: string | number | Decimal;
+  hasTargetLedgerRow: boolean;
+  grossAmount?: string | number | Decimal;
+  currentPenalty?: string | number | Decimal;
+  paidAmount?: string | number | Decimal;
+}): CappedPenaltyResult {
+  const reqDec = dec(params.requestedPenalty).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  if (reqDec.lte(0)) {
+    return {
+      requestedPenalty: 0,
+      actualDeducted: 0,
+      nextPenaltyTotal: round2(params.currentPenalty ?? 0),
+      nextNetAmount: round2(Decimal.max(0, dec(params.grossAmount ?? 0).minus(dec(params.currentPenalty ?? 0)))),
+      attributionStatus: 'NO_PENALTY',
+    };
+  }
+  if (!params.hasTargetLedgerRow) {
+    return {
+      requestedPenalty: round2(reqDec),
+      actualDeducted: 0,
+      nextPenaltyTotal: 0,
+      nextNetAmount: 0,
+      attributionStatus: 'UNATTRIBUTED',
+    };
+  }
+
+  const grossDec = dec(params.grossAmount ?? 0).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  const curPenDec = dec(params.currentPenalty ?? 0).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  const paidDec = dec(params.paidAmount ?? 0).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  const currentNetDec = Decimal.max(0, grossDec.minus(curPenDec)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  const maxDeductible = Decimal.max(0, currentNetDec.minus(paidDec)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  const actualDed = Decimal.min(reqDec, maxDeductible).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  const nextPen = curPenDec.plus(actualDed).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  const nextNet = Decimal.max(paidDec, grossDec.minus(nextPen)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+
+  return {
+    requestedPenalty: round2(reqDec),
+    actualDeducted: round2(actualDed),
+    nextPenaltyTotal: round2(nextPen),
+    nextNetAmount: round2(nextNet),
+    attributionStatus: actualDed.lt(reqDec) ? 'CAPPED_AT_UNPAID' : 'APPLIED',
+  };
+}
+

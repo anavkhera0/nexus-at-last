@@ -40,7 +40,7 @@ interface DashboardData {
 }
 
 export function DashboardView() {
-  const { session, companyEpoch, setActiveView, setWizardOpen } = useNexusStore();
+  const { session, companyEpoch, setActiveView, setWizardOpen, navigateTo, notify } = useNexusStore();
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -49,8 +49,9 @@ export function DashboardView() {
     setLoading(true);
     apiRequest<DashboardData>('/dashboard')
       .then(setData)
+      .catch((err) => notify('error', err instanceof Error ? err.message : 'Failed to load dashboard metrics'))
       .finally(() => setLoading(false));
-  }, [session?.active_company?.company_id, companyEpoch]);
+  }, [session?.active_company?.company_id, companyEpoch, notify]);
 
   if (!session?.active_company) {
     return (
@@ -240,9 +241,29 @@ export function DashboardView() {
                   const dz = l.total_dozens || pcs / 12;
                   return (
                     <tr key={l.lot_id} className="hover:bg-[#1b2029]/60">
-                      <td className="px-4 py-2.5 font-mono text-[#e6edf3]">{l.lot_number}</td>
+                      <td className="px-4 py-2.5 font-mono">
+                        <button
+                          type="button"
+                          onClick={() => navigateTo({ view: 'lots', search: l.lot_number })}
+                          className="text-[#93c5fd] hover:underline"
+                        >
+                          {l.lot_number}
+                        </button>
+                      </td>
                       <td className="px-4 py-2.5 text-[#e6edf3]">{l.product_name}</td>
-                      <td className="px-4 py-2.5 text-[#9aa5b4]">{l.cutter_name || '—'}</td>
+                      <td className="px-4 py-2.5 text-[#9aa5b4]">
+                        {l.cutter_name ? (
+                          <button
+                            type="button"
+                            onClick={() => navigateTo({ view: 'worker-pay', search: l.cutter_name ?? '' })}
+                            className="hover:text-[#93c5fd] hover:underline"
+                          >
+                            {l.cutter_name}
+                          </button>
+                        ) : (
+                          '—'
+                        )}
+                      </td>
                       <td className="px-4 py-2.5 text-[#9aa5b4]">{l.status.replace('_', ' ')}</td>
                       <td className="px-4 py-2.5 text-right font-mono tabular-nums">
                         {formatNumber(pcs)} pcs <span className="text-[10px] text-[#9aa5b4]">({dz.toFixed(2)} dz)</span>

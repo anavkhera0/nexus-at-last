@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Search } from 'lucide-react';
 import { useNexusStore } from '../../hooks/useNexusStore';
 import { apiRequest } from '../../lib/api';
 import { formatDate, formatNumber } from '../../lib/validation';
@@ -47,7 +48,7 @@ interface LotRow {
 }
 
 export function PackerBalanceView() {
-  const { session, companyEpoch, notify } = useNexusStore();
+  const { session, companyEpoch, notify, navigateTo, navigationTarget, clearNavigationTarget } = useNexusStore();
   const [balances, setBalances] = useState<Balance[]>([]);
   const [logs, setLogs] = useState<ReconLog[]>([]);
   const [workers, setWorkers] = useState<WorkerRow[]>([]);
@@ -63,41 +64,103 @@ export function PackerBalanceView() {
     qty: 10,
   });
 
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState('ALL');
+
   const packers = useMemo(() => workers.filter((w) => w.active === 1 && w.primary_category === 'PACKER'), [workers]);
   const stitchers = useMemo(() => workers.filter((w) => w.active === 1 && w.primary_category === 'STITCHER'), [workers]);
 
   const load = useCallback(async () => {
-    const [bRes, wRes, lRes] = await Promise.all([
-      apiRequest<{ balances: Balance[]; logs: ReconLog[] }>('/packer-balances'),
-      apiRequest<{ workers: WorkerRow[] }>('/workers'),
-      apiRequest<{ lots: LotRow[] }>('/lots'),
-    ]);
-    setBalances(bRes.balances);
-    setLogs(bRes.logs);
-    setWorkers(wRes.workers);
-    setLots(lRes.lots);
+    try {
+      const [bRes, wRes, lRes] = await Promise.all([
+        apiRequest<{ balances: Balance[]; logs: ReconLog[] }>('/packer-balances'),
+        apiRequest<{ workers: WorkerRow[] }>('/workers'),
+        apiRequest<{ lots: LotRow[] }>('/lots'),
+      ]);
+      setBalances(bRes.balances);
+      setLogs(bRes.logs);
+      setWorkers(wRes.workers);
+      setLots(lRes.lots);
 
-    const pList = wRes.workers.filter((w) => w.active === 1 && w.primary_category === 'PACKER');
-    const sList = wRes.workers.filter((w) => w.active === 1 && w.primary_category === 'STITCHER');
-    if (!fifoForm.packer_id && pList.length) setFifoForm((p) => ({ ...p, packer_id: pList[0].worker_id }));
-    if (!issueForm.packer_id && pList.length) {
-      const firstLot = lRes.lots[0];
-      const firstSizes = Object.keys(firstLot?.sizes ?? {});
-      setIssueForm((p) => ({
-        ...p,
-        packer_id: pList[0].worker_id,
-        lot_id: firstLot?.lot_id || '',
-        product_id: firstLot?.product_id || '',
-        original_stitcher_id: sList[0]?.worker_id || '',
-        size_code: firstSizes[0] || 'ALL',
-      }));
+      const pList = wRes.workers.filter((w) => w.active === 1 && w.primary_category === 'PACKER');
+      const sList = wRes.workers.filter((w) => w.active === 1 && w.primary_category === 'STITCHER');
+      if (pList.length) {
+        setFifoForm((p) => (p.packer_id ? p : { ...p, packer_id: pList[0].worker_id }));
+        const firstLot = lRes.lots[0];
+        const firstSizes = Object.keys(firstLot?.sizes ?? {});
+        setIssueForm((p) =>
+          p.packer_id
+            ? p
+            : {
+                ...p,
+                packer_id: pList[0].worker_id,
+                lot_id: firstLot?.lot_id || '',
+                product_id: firstLot?.product_id || '',
+                original_stitcher_id: sList[0]?.worker_id || '',
+                size_code: firstSizes[0] || 'ALL',
+              }
+        );
+      }
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to load packer balances');
     }
-  }, [fifoForm.packer_id, issueForm.packer_id]);
+  }, [notify]);
 
   useEffect(() => {
     if (!session?.active_company) return;
     void load();
   }, [load, companyEpoch, session?.active_company?.company_id]);
+
+  useEffect(() => {
+    if (!navigationTarget || navigationTarget.view !== 'packer-balance') return;
+    if (navigationTarget.search !== undefined) setSearch(navigationTarget.search);
+    clearNavigationTarget();
+  }, [navigationTarget, clearNavigationTarget]);
+
+  const [lotStitcherHint, setLotStitcherHint] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!issueForm.lot_id) {
+      setLotStitcherHint(null);
+      return;
+    }
+    let cancelled = false;
+    apiRequest<{ stitchers: Array<{ worker_id: string; worker_name: string }> }>(`/lots/${issueForm.lot_id}/stitchers`)
+      .then((res) => {
+        if (cancelled) return;
+        const unique = Array.from(new Map(res.stitchers.map((s) => [s.worker_id, s])).values());
+        if (unique.length === 1) {
+          setIssueForm((prev) => ({ ...prev, original_stitcher_id: unique[0].worker_id }));
+          setLotStitcherHint(`Auto-linked from Lot: ${unique[0].worker_name} · Editable`);
+        } else if (unique.length > 1) {
+          setLotStitcherHint(`${unique.length} stitchers worked on this Lot · Pick one`);
+        } else {
+          setLotStitcherHint(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setLotStitcherHint(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [issueForm.lot_id]);
+
+  const filteredBalances = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return balances.filter((b) => {
+      if (statusFilter === 'OPEN' && b.outstanding_qty <= 0) return false;
+      if (statusFilter === 'RECONCILED' && b.outstanding_qty > 0) return false;
+      if (!q) return true;
+      return (
+        b.packer_name.toLowerCase().includes(q) ||
+        b.lot_number.toLowerCase().includes(q) ||
+        b.product_name.toLowerCase().includes(q) ||
+        (b.original_stitcher_name || '').toLowerCase().includes(q) ||
+        b.size_code.toLowerCase().includes(q)
+      );
+    });
+  }, [balances, search, statusFilter]);
 
   const selectedIssueLot = useMemo(() => lots.find((l) => l.lot_id === issueForm.lot_id) ?? null, [lots, issueForm.lot_id]);
   const issueSizeOptions = useMemo(() => {
@@ -149,7 +212,7 @@ export function PackerBalanceView() {
         <div>
           <h1 className="text-lg font-semibold text-[#e6edf3]">Packer Piece Balance (Physical Accountability)</h1>
           <p className="text-xs text-[#9aa5b4]">
-            Exclusively for Packing workers — enforced by backend & SQLite triggers. Stitchers hold zero physical pieces.
+            Exclusively for Packing workers — enforced by PostgreSQL & server-side rules. Stitchers hold zero physical pieces.
           </p>
         </div>
         <div className="text-right">
@@ -230,6 +293,7 @@ export function PackerBalanceView() {
               <HybridSelect
                 value={issueForm.original_stitcher_id}
                 onChange={(val) => setIssueForm({ ...issueForm, original_stitcher_id: val })}
+                hintText={lotStitcherHint}
                 options={stitchers.map((s) => ({ value: s.worker_id, label: s.name, code: s.code }))}
               />
             </div>
@@ -264,6 +328,29 @@ export function PackerBalanceView() {
         </form>
       </div>
 
+      {/* Search & Filter */}
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="relative flex-1 min-w-[200px]">
+          <Search className="w-3.5 h-3.5 text-[#9aa5b4] absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            className="w-full h-9 pl-8 pr-3 bg-[#151921] border border-[#262d38] rounded text-xs text-[#e6edf3] focus:outline-none focus:border-[#3b82f6]"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Filter by packer, lot, product, stitcher, or size..."
+          />
+        </div>
+        <select
+          aria-label="Filter balance status"
+          className="h-9 px-2.5 bg-[#151921] border border-[#262d38] rounded text-xs text-[#e6edf3]"
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value)}
+        >
+          <option value="ALL">All Balances</option>
+          <option value="OPEN">Open Outstanding</option>
+          <option value="RECONCILED">Fully Reconciled</option>
+        </select>
+      </div>
+
       {/* Size-Preserving FIFO Ledger */}
       <div className="border border-[#262d38] rounded-md bg-[#151921] overflow-x-auto">
         <table className="w-full text-xs">
@@ -281,17 +368,44 @@ export function PackerBalanceView() {
             </tr>
           </thead>
           <tbody className="divide-y divide-[#262d38]">
-            {balances.map((b, idx) => (
+            {filteredBalances.map((b, idx) => (
               <tr key={b.balance_id} className="hover:bg-[#1b2029]/60">
                 <td className="px-4 py-2.5 font-mono text-[#9aa5b4]">
                   #{idx + 1} · {formatDate(b.created_at)}
                 </td>
-                <td className="px-4 py-2.5 font-medium">{b.packer_name}</td>
+                <td className="px-4 py-2.5 font-medium">
+                  <button
+                    type="button"
+                    onClick={() => navigateTo({ view: 'worker-pay', workerId: b.packer_id, search: b.packer_name })}
+                    className="hover:text-[#93c5fd] hover:underline"
+                  >
+                    {b.packer_name}
+                  </button>
+                </td>
                 <td className="px-4 py-2.5">
-                  <span className="font-mono">{b.lot_number}</span> · {b.product_name}
+                  <button
+                    type="button"
+                    onClick={() => navigateTo({ view: 'lots', search: b.lot_number })}
+                    className="font-mono text-[#93c5fd] hover:underline"
+                  >
+                    {b.lot_number}
+                  </button>{' '}
+                  · {b.product_name}
                 </td>
                 <td className="px-4 py-2.5 font-mono">{b.size_code}</td>
-                <td className="px-4 py-2.5 text-[#9aa5b4]">{b.original_stitcher_name ?? '—'}</td>
+                <td className="px-4 py-2.5 text-[#9aa5b4]">
+                  {b.original_stitcher_name ? (
+                    <button
+                      type="button"
+                      onClick={() => navigateTo({ view: 'worker-pay', search: b.original_stitcher_name ?? '' })}
+                      className="hover:text-[#93c5fd] hover:underline"
+                    >
+                      {b.original_stitcher_name}
+                    </button>
+                  ) : (
+                    '—'
+                  )}
+                </td>
                 <td className="px-4 py-2.5 text-right font-mono tabular-nums">{formatNumber(b.initial_qty)}</td>
                 <td className="px-4 py-2.5 text-right font-mono tabular-nums text-emerald-300">
                   {formatNumber(b.reconciled_qty)}
@@ -302,10 +416,10 @@ export function PackerBalanceView() {
                 <td className="px-4 py-2.5 text-[#9aa5b4]">{b.status.replace('_', ' ')}</td>
               </tr>
             ))}
-            {balances.length === 0 && (
+            {filteredBalances.length === 0 && (
               <tr>
                 <td colSpan={9} className="px-4 py-10 text-center text-[#9aa5b4]">
-                  No Packer piece balances recorded.
+                  No matching Packer piece balances found.
                 </td>
               </tr>
             )}

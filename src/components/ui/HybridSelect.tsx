@@ -22,6 +22,7 @@ interface HybridSelectProps {
   onCreateNew?: () => void;
   createLabel?: string;
   emptyText?: string;
+  hintText?: string | null;
   className?: string;
 }
 
@@ -38,6 +39,7 @@ export function HybridSelect({
   onCreateNew,
   createLabel = '+ Create New',
   emptyText = 'No matching items',
+  hintText = null,
   className = '',
 }: HybridSelectProps) {
   const [open, setOpen] = useState(false);
@@ -179,6 +181,7 @@ export function HybridSelect({
           </span>
         </button>
       </div>
+      {hintText && <p className="mt-1 text-[10px] text-[#9aa5b4]">{hintText}</p>}
 
       {open && (
         <div className="absolute left-0 right-0 mt-1 bg-[#151921] border border-[#262d38] rounded-md shadow-2xl z-50 overflow-hidden">

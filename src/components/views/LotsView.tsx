@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Eye, Layers, Plus } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Copy, Eye, Layers, Plus, Printer, Search } from 'lucide-react';
 import { useNexusStore } from '../../hooks/useNexusStore';
 import { apiRequest } from '../../lib/api';
+import { resolveSuggestedCutter } from '../../lib/autofill';
 import {
   basisLabel,
   computeSizeQuantitiesSummary,
@@ -41,6 +42,8 @@ interface Product {
   printing_applicable: number;
   workflow?: Record<string, boolean>;
   alteration_hold_enabled: number;
+  default_cutter_id?: string | null;
+  default_cutter_name?: string | null;
   rates: ProductRate[];
 }
 
@@ -92,7 +95,7 @@ interface Lot {
 }
 
 export function LotsView() {
-  const { session, companyEpoch, notify, setActiveView } = useNexusStore();
+  const { session, companyEpoch, notify, setActiveView, navigateTo, navigationTarget, clearNavigationTarget } = useNexusStore();
   const [lots, setLots] = useState<Lot[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [workers, setWorkers] = useState<WorkerRow[]>([]);
@@ -100,12 +103,17 @@ export function LotsView() {
 
   const [lotModal, setLotModal] = useState(false);
   const [snapshotTarget, setSnapshotTarget] = useState<Lot | null>(null);
+  const [jobCardTarget, setJobCardTarget] = useState<Lot | null>(null);
+
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState('ALL');
 
   const [selectedProductId, setSelectedProductId] = useState('');
   const [selectedCutterId, setSelectedCutterId] = useState('');
   const [customLotNumber, setCustomLotNumber] = useState('');
   const [sizeQuantities, setSizeQuantities] = useState<Record<string, number>>({});
   const [notes, setNotes] = useState('');
+  const [cutterOverrideReason, setCutterOverrideReason] = useState('');
 
   // Quantity distribution helper (explicit preview + Apply Distribution)
   const [distTotal, setDistTotal] = useState(120);
@@ -113,26 +121,40 @@ export function LotsView() {
   const [distWeights, setDistWeights] = useState<Record<string, number>>({});
 
   const load = useCallback(async () => {
-    const [lRes, pRes, wRes, sRes] = await Promise.all([
-      apiRequest<{ lots: Lot[] }>('/lots'),
-      apiRequest<{ products: Product[] }>('/products'),
-      apiRequest<{ workers: WorkerRow[] }>('/workers'),
-      apiRequest<{ settings: { lot_prefix: string; next_lot_seq: number; cutter_range_mode?: string } }>('/settings/holds'),
-    ]);
-    setLots(lRes.lots);
-    setProducts(pRes.products);
-    setWorkers(wRes.workers);
-    setLotSettings({
-      lot_prefix: sRes.settings.lot_prefix || 'LOT',
-      next_lot_seq: Number(sRes.settings.next_lot_seq || 1),
-      cutter_range_mode: sRes.settings.cutter_range_mode || 'WARN',
-    });
-  }, []);
+    try {
+      const [lRes, pRes, wRes, sRes] = await Promise.all([
+        apiRequest<{ lots: Lot[] }>('/lots'),
+        apiRequest<{ products: Product[] }>('/products'),
+        apiRequest<{ workers: WorkerRow[] }>('/workers'),
+        apiRequest<{ settings: { lot_prefix: string; next_lot_seq: number; cutter_range_mode?: string } }>('/settings/holds'),
+      ]);
+      setLots(lRes.lots);
+      setProducts(pRes.products);
+      setWorkers(wRes.workers);
+      setLotSettings({
+        lot_prefix: sRes.settings.lot_prefix || 'LOT',
+        next_lot_seq: Number(sRes.settings.next_lot_seq || 1),
+        cutter_range_mode: sRes.settings.cutter_range_mode || 'WARN',
+      });
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to load lots');
+    }
+  }, [notify]);
 
   useEffect(() => {
     if (!session?.active_company) return;
     void load();
   }, [load, companyEpoch, session?.active_company?.company_id]);
+
+  useEffect(() => {
+    if (!navigationTarget || navigationTarget.view !== 'lots') return;
+    if (navigationTarget.search !== undefined) setSearch(navigationTarget.search);
+    if (navigationTarget.lotId && lots.length > 0) {
+      const match = lots.find((l) => l.lot_id === navigationTarget.lotId);
+      if (match) setSnapshotTarget(match);
+    }
+    clearNavigationTarget();
+  }, [navigationTarget, lots, clearNavigationTarget]);
 
   const activeProducts = useMemo(() => products.filter((p) => p.active === 1 && p.status === 'ACTIVE'), [products]);
   const activeCutters = useMemo(() => workers.filter((w) => w.active === 1 && w.primary_category === 'CUTTER'), [workers]);
@@ -152,6 +174,28 @@ export function LotsView() {
     [activeProducts, selectedProductId]
   );
 
+  const recentCutterIds = useMemo<string[]>(() => {
+    if (typeof localStorage === 'undefined') return [];
+    try {
+      const raw = localStorage.getItem('nexus_recent_lot_cutters');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.map(String) : [];
+    } catch {
+      return [];
+    }
+  }, [lotModal]);
+
+  const cutterSuggestion = useMemo(
+    () =>
+      resolveSuggestedCutter({
+        lotNumber: nextLotPreview,
+        cutters: activeCutters,
+        productDefaultCutterId: selectedProduct?.default_cutter_id,
+        recentCutterIds,
+      }),
+    [nextLotPreview, activeCutters, selectedProduct?.default_cutter_id, recentCutterIds]
+  );
+
   const initProductSizes = (prodId: string) => {
     const prod = activeProducts.find((p) => p.product_id === prodId);
     const nextSizes: Record<string, number> = {};
@@ -165,16 +209,59 @@ export function LotsView() {
   };
 
   const openNewLotModal = () => {
-    const firstProd = activeProducts[0]?.product_id ?? '';
-    setSelectedProductId(firstProd);
-    initProductSizes(firstProd);
+    const firstProd = activeProducts[0];
+    const firstProdId = firstProd?.product_id ?? '';
+    setSelectedProductId(firstProdId);
+    initProductSizes(firstProdId);
     setCustomLotNumber('');
     setNotes('');
+    setCutterOverrideReason('');
     const preview = `${lotSettings.lot_prefix}-${String(lotSettings.next_lot_seq).padStart(3, '0')}`;
-    const matched = findMatchingCutter(preview, activeCutters);
-    setSelectedCutterId(matched?.worker_id ?? activeCutters[0]?.worker_id ?? '');
+    const suggested = resolveSuggestedCutter({
+      lotNumber: preview,
+      cutters: activeCutters,
+      productDefaultCutterId: firstProd?.default_cutter_id,
+      recentCutterIds,
+    });
+    setSelectedCutterId(suggested.cutter?.worker_id ?? activeCutters[0]?.worker_id ?? '');
     setLotModal(true);
   };
+
+  const cloneLot = (lot: Lot) => {
+    const prod = activeProducts.find((p) => p.product_id === lot.product_id);
+    if (!prod) {
+      notify('error', 'Source product is no longer ACTIVE and cannot be cloned.');
+      return;
+    }
+    setSelectedProductId(prod.product_id);
+    const nextSizes: Record<string, number> = {};
+    const nextWeights: Record<string, number> = {};
+    prod.sizes.forEach((s) => {
+      nextSizes[s] = Number(lot.sizes[s] ?? 0);
+      nextWeights[s] = 1;
+    });
+    setSizeQuantities(nextSizes);
+    setDistWeights(nextWeights);
+    setCustomLotNumber('');
+    setNotes(`Cloned from ${lot.lot_number}`);
+    setCutterOverrideReason('');
+    setSelectedCutterId(lot.cutter_id || activeCutters[0]?.worker_id || '');
+    setLotModal(true);
+  };
+
+  const filteredLots = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return lots.filter((l) => {
+      if (statusFilter !== 'ALL' && l.status !== statusFilter) return false;
+      if (!q) return true;
+      return (
+        l.lot_number.toLowerCase().includes(q) ||
+        l.product_name.toLowerCase().includes(q) ||
+        l.product_sku.toLowerCase().includes(q) ||
+        (l.cutter_name || '').toLowerCase().includes(q)
+      );
+    });
+  }, [lots, search, statusFilter]);
 
   useEffect(() => {
     if (!lotModal) return;
@@ -204,6 +291,7 @@ export function LotsView() {
   }, [selectedCutter, nextLotPreview]);
 
   const canManageLots = Boolean(session?.active_company?.permissions.manageLots);
+  const canOverrideCutter = Boolean(session?.active_company?.permissions.overrideWorkflowWarnings);
 
   const createLot = async () => {
     try {
@@ -219,8 +307,13 @@ export function LotsView() {
         notify('error', 'Enter positive quantities across one or more sizes.');
         return;
       }
-      if (lotSettings.cutter_range_mode === 'STRICT' && cutterRangeMismatch) {
-        notify('error', 'Strict Cutter Range Mode is enabled: selected Cutter range does not match this Lot number.');
+      const needsOverride = lotSettings.cutter_range_mode === 'STRICT' && cutterRangeMismatch;
+      if (needsOverride && !canOverrideCutter) {
+        notify('error', 'Strict Cutter Range Mode: supervisor permission required to override this Cutter mismatch.');
+        return;
+      }
+      if (needsOverride && cutterOverrideReason.trim().length < 5) {
+        notify('error', 'Enter a written supervisor override reason (at least 5 characters) to override the cutter range.');
         return;
       }
 
@@ -233,6 +326,7 @@ export function LotsView() {
           sizes: sizeQuantities,
           planned_qty: qtySummary.totalPieces,
           notes,
+          ...(needsOverride ? { allow_override: true, override_reason: cutterOverrideReason.trim() } : {}),
         },
       });
       notify(
@@ -291,6 +385,31 @@ export function LotsView() {
         </div>
       </div>
 
+      {/* Search & Status Filter Bar */}
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="relative flex-1 min-w-[200px]">
+          <Search className="w-3.5 h-3.5 text-[#9aa5b4] absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            className="w-full h-9 pl-8 pr-3 bg-[#151921] border border-[#262d38] rounded text-xs text-[#e6edf3] focus:outline-none focus:border-[#3b82f6]"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search lot #, product name, SKU, or cutter..."
+          />
+        </div>
+        <select
+          aria-label="Filter lots by status"
+          className="h-9 px-2.5 bg-[#151921] border border-[#262d38] rounded text-xs text-[#e6edf3]"
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value)}
+        >
+          <option value="ALL">All Statuses</option>
+          <option value="OPEN">Open</option>
+          <option value="IN_PROGRESS">In Progress</option>
+          <option value="COMPLETED">Completed</option>
+          <option value="CLOSED">Closed</option>
+        </select>
+      </div>
+
       <div className="border border-[#262d38] rounded-md bg-[#151921] overflow-x-auto">
         <table className="w-full text-xs">
           <thead className="bg-[#12161d] text-[#9aa5b4] border-b border-[#262d38]">
@@ -308,18 +427,45 @@ export function LotsView() {
             </tr>
           </thead>
           <tbody className="divide-y divide-[#262d38]">
-            {lots.map((l) => (
+            {filteredLots.map((l) => (
               <tr key={l.lot_id} className="hover:bg-[#1b2029]/60">
                 <td className="px-4 py-3 font-mono font-medium text-[#e6edf3] whitespace-nowrap">
-                  <div>{l.lot_number}</div>
                   <button
                     type="button"
-                    onClick={() => setSnapshotTarget(l)}
-                    className="mt-0.5 text-[10px] text-[#93c5fd] hover:underline inline-flex items-center gap-1"
+                    onClick={() => navigateTo({ view: 'production', lotId: l.lot_id })}
+                    className="text-[#93c5fd] hover:underline"
+                    title="Open in Production Floor"
                   >
-                    <Eye className="w-3 h-3" />
-                    <span>View Snapshot</span>
+                    {l.lot_number}
                   </button>
+                  <div className="mt-1 flex items-center gap-2.5 text-[10px]">
+                    <button
+                      type="button"
+                      onClick={() => setSnapshotTarget(l)}
+                      className="text-[#93c5fd] hover:underline inline-flex items-center gap-1"
+                    >
+                      <Eye className="w-3 h-3" />
+                      <span>Snapshot</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setJobCardTarget(l)}
+                      className="text-[#c9d1d9] hover:text-white inline-flex items-center gap-1"
+                    >
+                      <Printer className="w-3 h-3" />
+                      <span>Card</span>
+                    </button>
+                    {canManageLots && (
+                      <button
+                        type="button"
+                        onClick={() => cloneLot(l)}
+                        className="text-[#c9d1d9] hover:text-white inline-flex items-center gap-1"
+                      >
+                        <Copy className="w-3 h-3" />
+                        <span>Clone</span>
+                      </button>
+                    )}
+                  </div>
                 </td>
                 <td className="px-4 py-3">
                   <div className="text-[#e6edf3] font-medium">{l.product_name}</div>
@@ -328,9 +474,15 @@ export function LotsView() {
                   </div>
                 </td>
                 <td className="px-4 py-3">
-                  {l.cutter_name ? (
+                  {l.cutter_name && l.cutter_id ? (
                     <div>
-                      <div className="text-[#e6edf3]">{l.cutter_name}</div>
+                      <button
+                        type="button"
+                        onClick={() => navigateTo({ view: 'worker-pay', workerId: l.cutter_id!, search: l.cutter_name ?? '' })}
+                        className="text-[#e6edf3] hover:text-[#93c5fd] hover:underline text-left"
+                      >
+                        {l.cutter_name}
+                      </button>
                       <div className="text-[10px] font-mono text-[#9aa5b4]">
                         {l.cutter_code}
                         {l.cutter_lot_range_start !== null && l.cutter_lot_range_end !== null
@@ -378,10 +530,10 @@ export function LotsView() {
                 </td>
               </tr>
             ))}
-            {lots.length === 0 && (
+            {filteredLots.length === 0 && (
               <tr>
                 <td colSpan={10} className="px-4 py-10 text-center text-[#9aa5b4]">
-                  No lots created in this company yet.
+                  No matching lots found.
                 </td>
               </tr>
             )}
@@ -406,6 +558,14 @@ export function LotsView() {
                 onChange={(val) => {
                   setSelectedProductId(val);
                   initProductSizes(val);
+                  const prod = activeProducts.find((p) => p.product_id === val);
+                  const nextSug = resolveSuggestedCutter({
+                    lotNumber: nextLotPreview,
+                    cutters: activeCutters,
+                    productDefaultCutterId: prod?.default_cutter_id,
+                    recentCutterIds,
+                  });
+                  if (nextSug.cutter) setSelectedCutterId(nextSug.cutter.worker_id);
                 }}
                 recentKey="lot_products"
                 clearable={false}
@@ -439,10 +599,21 @@ export function LotsView() {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <label className="text-[11px] font-medium text-[#e6edf3]">Assigned Cutter (Mandatory) *</label>
               {autoMatchedCutter && (
-                <span className="text-[11px] text-emerald-300 flex items-center gap-1 font-mono">
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  Range Match: {autoMatchedCutter.name} ({autoMatchedCutter.cutter_lot_range_start}–{autoMatchedCutter.cutter_lot_range_end})
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] text-emerald-300 flex items-center gap-1 font-mono">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Range Match: {autoMatchedCutter.name} ({autoMatchedCutter.cutter_lot_range_start}–{autoMatchedCutter.cutter_lot_range_end})
+                  </span>
+                  {selectedCutterId !== autoMatchedCutter.worker_id && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedCutterId(autoMatchedCutter.worker_id)}
+                      className="text-[10px] text-[#93c5fd] hover:underline"
+                    >
+                      Use Range Match
+                    </button>
+                  )}
+                </div>
               )}
             </div>
             <HybridSelect
@@ -450,6 +621,7 @@ export function LotsView() {
               onChange={setSelectedCutterId}
               recentKey="lot_cutters"
               clearable={false}
+              hintText={cutterSuggestion.cutter?.worker_id === selectedCutterId ? cutterSuggestion.hint : 'Manually selected cutter · Editable'}
               placeholder="Select active Cutter..."
               options={activeCutters.map((c) => ({
                 value: c.worker_id,
@@ -462,13 +634,25 @@ export function LotsView() {
               }))}
             />
             {cutterRangeMismatch && (
-              <div className="text-[11px] text-amber-300 flex items-center gap-1.5">
-                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                <span>
-                  {lotSettings.cutter_range_mode === 'STRICT'
-                    ? 'Strict mode blocks submission when Cutter lot range does not include this Lot number.'
-                    : 'Non-blocking warning: Lot number falls outside selected Cutter’s configured range.'}
-                </span>
+              <div className="space-y-2 pt-1">
+                <div className="text-[11px] text-amber-300 flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    {lotSettings.cutter_range_mode === 'STRICT'
+                      ? canOverrideCutter
+                        ? 'Strict Cutter Range Mode: enter a supervisor override reason below to proceed.'
+                        : 'Strict mode blocks submission when Cutter lot range does not include this Lot number.'
+                      : 'Non-blocking warning: Lot number falls outside selected Cutter’s configured range.'}
+                  </span>
+                </div>
+                {lotSettings.cutter_range_mode === 'STRICT' && canOverrideCutter && (
+                  <input
+                    className={fieldCls}
+                    value={cutterOverrideReason}
+                    onChange={(e) => setCutterOverrideReason(e.target.value)}
+                    placeholder="Written supervisor override reason (required & audited)..."
+                  />
+                )}
               </div>
             )}
           </div>
@@ -661,6 +845,117 @@ export function LotsView() {
                   </tbody>
                 </table>
               </div>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* PRINTABLE LOT JOB CARD MODAL */}
+      <Modal
+        open={Boolean(jobCardTarget)}
+        onClose={() => setJobCardTarget(null)}
+        title={`Production Job Card — ${jobCardTarget?.lot_number ?? ''}`}
+        subtitle={`${session?.active_company?.company_name ?? ''} · Cutting Floor Traveler`}
+        maxWidth="max-w-2xl"
+        printFriendly
+      >
+        {jobCardTarget && (
+          <div className="space-y-4 text-xs print-surface">
+            <div className="flex justify-end no-print">
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="h-8 px-3 bg-[#2563eb] text-white rounded inline-flex items-center gap-1.5"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>Print Job Card</span>
+              </button>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-3 bg-[#0e1116] border border-[#262d38] rounded">
+              <div>
+                <div className="text-[10px] text-[#9aa5b4]">Lot Number</div>
+                <div className="font-mono font-semibold text-sm text-[#e6edf3]">{jobCardTarget.lot_number}</div>
+              </div>
+              <div>
+                <div className="text-[10px] text-[#9aa5b4]">Product</div>
+                <div className="font-medium text-[#e6edf3]">{jobCardTarget.product_name}</div>
+                <div className="text-[10px] font-mono text-[#9aa5b4]">{jobCardTarget.product_sku}</div>
+              </div>
+              <div>
+                <div className="text-[10px] text-[#9aa5b4]">Assigned Cutter</div>
+                <div className="text-[#e6edf3]">{jobCardTarget.cutter_name || 'Unassigned'}</div>
+              </div>
+              <div>
+                <div className="text-[10px] text-[#9aa5b4]">Total Planned</div>
+                <div className="font-mono font-semibold text-[#e6edf3]">
+                  {formatNumber(jobCardTarget.total_pieces)} pcs ({(jobCardTarget.total_dozens || 0).toFixed(2)} dz)
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <h3 className="font-medium text-[#e6edf3] mb-1.5">Ordered Size Breakdown</h3>
+              <table className="w-full border border-[#262d38] rounded overflow-hidden font-mono text-[11px]">
+                <thead className="bg-[#12161d] text-[#9aa5b4]">
+                  <tr>
+                    {Object.keys(jobCardTarget.sizes || {}).map((sz) => (
+                      <th key={sz} className="px-2.5 py-1.5 text-center border-r border-[#262d38] last:border-r-0">
+                        {sz}
+                      </th>
+                    ))}
+                    <th className="px-2.5 py-1.5 text-center">TOTAL</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    {Object.entries(jobCardTarget.sizes || {}).map(([sz, q]) => (
+                      <td key={sz} className="px-2.5 py-2 text-center border-r border-[#262d38] last:border-r-0">
+                        {q}
+                      </td>
+                    ))}
+                    <td className="px-2.5 py-2 text-center font-semibold">{jobCardTarget.total_pieces}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div>
+              <h3 className="font-medium text-[#e6edf3] mb-1.5">Stage Sign-Off Sheet</h3>
+              <table className="w-full border border-[#262d38] rounded overflow-hidden text-[11px]">
+                <thead className="bg-[#12161d] text-[#9aa5b4]">
+                  <tr>
+                    <th className="text-left px-3 py-1.5">Stage</th>
+                    <th className="text-left px-3 py-1.5">Worker Name</th>
+                    <th className="text-right px-3 py-1.5">Completed Qty</th>
+                    <th className="text-right px-3 py-1.5">Rate</th>
+                    <th className="text-center px-3 py-1.5">Sign / Date</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#262d38]">
+                  {(['CUTTING', 'PRINTING', 'STITCHING', 'PACKING'] as const)
+                    .filter((st) =>
+                      jobCardTarget.snapshot_meta?.workflow_json
+                        ? jobCardTarget.snapshot_meta.workflow_json[st] !== false
+                        : st === 'PRINTING'
+                        ? Number(jobCardTarget.snapshot_meta?.printing_applicable ?? jobCardTarget.printing_applicable ?? 1) === 1
+                        : true
+                    )
+                    .map((st) => {
+                      const baseRate = jobCardTarget.rate_snapshot.find((r) => r.stage === st && !r.worker_id && !r.size_code);
+                      return (
+                        <tr key={st}>
+                          <td className="px-3 py-3 font-medium">{stageLabel(st)}</td>
+                          <td className="px-3 py-3 text-[#6b7685]">____________________</td>
+                          <td className="px-3 py-3 text-right text-[#6b7685]">__________ pcs</td>
+                          <td className="px-3 py-3 text-right font-mono">
+                            {baseRate ? `${formatCurrency(baseRate.rate)}/${baseRate.rate_basis.replace('PER_', '').toLowerCase()}` : '—'}
+                          </td>
+                          <td className="px-3 py-3 text-center text-[#6b7685]">____________</td>
+                        </tr>
+                      );
+                    })}
+                </tbody>
+              </table>
             </div>
           </div>
         )}

@@ -176,7 +176,7 @@ export async function getLotWipReport(companyId: string, filters: ReportFilter =
     const cutter = l.cutterId ? workerMap.get(l.cutterId) : undefined;
     const wf = l.snapshotMeta?.workflow ?? { CUTTING: true, PRINTING: true, STITCHING: true, PACKING: true };
 
-    const lotEntries = peRows.filter((pe) => pe.lotId === l.id);
+    const lotEntries = peRows.filter((pe) => pe.lotId === l.id && pe.status !== 'REVERSED');
     const sumStage = (st: ProductionStage) =>
       lotEntries.filter((e) => e.stage === st).reduce((acc, e) => acc + e.assignedQty, 0);
 
@@ -335,11 +335,15 @@ export async function getPackingQualityReport(companyId: string, filters: Report
     };
   });
 
-  // FIFO Packer Piece Balances table
+  // FIFO Packer Piece Balances table (honors same filters as split entries)
   const filteredBalances = balRows
     .filter((b) => {
+      const lot = lotMap.get(b.lotId);
+      const prod = prodMap.get(b.productId);
       if (filters.lotId && b.lotId !== filters.lotId) return false;
       if (filters.workerId && b.packerId !== filters.workerId && b.originalStitcherId !== filters.workerId) return false;
+      if (filters.productGroupId && (prod?.productGroupId ?? lot?.snapshotMeta?.product_group_id) !== filters.productGroupId) return false;
+      if (!inDateRange(b.createdAt, filters.from, filters.to)) return false;
       return true;
     })
     .map((b) => ({
@@ -557,10 +561,10 @@ export async function getLabourVarianceReport(companyId: string, filters: Report
     return true;
   });
 
-  const toDozen = (rate: string | number, basis: string): Decimal => {
+  const toDozen = (rate: string | number, basis: string): Decimal | null => {
+    if (basis === 'PER_LOT') return null; // Lump-sum lot rates cannot be expressed as per-dozen directly
     const r = dec(rate);
     if (basis === 'PER_PIECE') return r.mul(12);
-    if (basis === 'PER_DOZEN') return r;
     return r;
   };
 
@@ -600,15 +604,21 @@ export async function getLabourVarianceReport(companyId: string, filters: Report
         : ['CUTTING', 'STITCHING', 'PACKING'];
 
       let groupBaselineDoz = new Decimal(0);
+      let hasPerLotStage = false;
       for (const st of stages) {
         const gr = gRates.find((r) => r.stage === st);
-        if (gr) groupBaselineDoz = groupBaselineDoz.plus(toDozen(gr.rate, gr.rateBasis));
+        if (gr) {
+          const doz = toDozen(gr.rate, gr.rateBasis);
+          if (doz === null) hasPerLotStage = true;
+          else groupBaselineDoz = groupBaselineDoz.plus(doz);
+        }
       }
 
       // Stage breakdown across filtered ledger
       const stageBreakdown = stages.map((st) => {
         const gr = gRates.find((r) => r.stage === st);
-        const groupDoz = gr ? toDozen(gr.rate, gr.rateBasis) : new Decimal(0);
+        const rawDoz = gr ? toDozen(gr.rate, gr.rateBasis) : new Decimal(0);
+        const groupDoz = rawDoz ?? new Decimal(0);
 
         const stEntries = prodLedger.filter((e) => e.stage === st && e.sourceType === 'STAGE_OUTPUT');
         const altEntries = prodLedger.filter((e) => e.stage === st && e.sourceType === 'ALTERATION_RETURN');
@@ -617,14 +627,16 @@ export async function getLabourVarianceReport(companyId: string, filters: Report
         const actualCost = stEntries.reduce((acc, e) => acc.plus(dec(e.netAmount)), new Decimal(0));
         const reworkCost = altEntries.reduce((acc, e) => acc.plus(dec(e.netAmount)), new Decimal(0));
 
-        // Average snapshotted rate across lots for this stage
+        // Average snapshotted rate across lots for this stage (excluding lump-sum PER_LOT rates from per-dozen average)
         let snapSum = new Decimal(0);
         let snapCount = 0;
         for (const l of prodLots) {
           const sr = l.snapshotRates?.find((r) => r.stage === st && !r.worker_id && !r.size_code);
-          if (sr) {
+          if (sr && sr.rate_basis !== 'PER_LOT') {
             snapSum = snapSum.plus(dec(sr.rate_per_dozen));
             snapCount++;
+          } else if (sr && sr.rate_basis === 'PER_LOT') {
+            hasPerLotStage = true;
           }
         }
         const avgSnapshotDoz = snapCount > 0 ? snapSum.div(snapCount) : groupDoz;
@@ -704,18 +716,24 @@ export async function getLabourVarianceReport(companyId: string, filters: Report
         total_labour_cost: round2(totalLabour),
         effective_actual_per_doz: round2(effectiveActualDoz),
         effective_actual_per_pc: round4(effectiveActualPc),
+        has_per_lot_stage: hasPerLotStage,
         stages: stageBreakdown,
         lots: lotDrilldown,
       };
     })
     .filter((r): r is NonNullable<typeof r> => r !== null);
 
-  // Verify ledger reconciliation: SUM(Lot Labour across all lots) === SUM(Worker Net Earned)
+  // Verify ledger reconciliation: SUM(Lot Labour) === SUM(Worker Net Earned) with identical filters
+  const prodMapLocal = new Map(prodRows.map((p) => [p.id, p]));
   const totalWorkerEarned = ledgerRows
     .filter((e) => {
       const lot = lotMap.get(e.lotId);
+      const prod = prodMapLocal.get(e.productId);
       if (filters.lotId && e.lotId !== filters.lotId) return false;
       if (filters.workerId && e.workerId !== filters.workerId) return false;
+      if (filters.productGroupId && (prod?.productGroupId ?? lot?.snapshotMeta?.product_group_id) !== filters.productGroupId) {
+        return false;
+      }
       if (lot && !inDateRange(lot.createdAt, filters.from, filters.to)) return false;
       return true;
     })
@@ -729,7 +747,7 @@ export async function getLabourVarianceReport(companyId: string, filters: Report
       total_labour_cost: round2(grandTotalLabour),
       total_rework_cost: round2(grandReworkCost),
       worker_earned_tie_out: round2(totalWorkerEarned),
-      tie_out_balanced: grandTotalLabour.minus(totalWorkerEarned).abs().lt(0.05) || Boolean(filters.productGroupId),
+      tie_out_balanced: grandTotalLabour.minus(totalWorkerEarned).abs().lt(0.05),
     },
     rows,
   };
@@ -967,31 +985,39 @@ export async function getReportsSummary(companyId: string) {
   return {
     reconciliation: recon,
     by_stage,
-    by_product: variance.rows.map((r) => ({
-      product_name: r.name,
-      sku: r.sku,
-      entries: r.lot_count,
-      gross_amount: r.total_labour_cost,
-      held_amount: 0,
-      paid_amount: 0,
-    })),
-    by_lot: wip.rows.map((l) => ({
-      lot_id: l.lot_id,
-      lot_number: l.lot_number,
-      product_name: l.product_name,
-      cutter_name: l.cutter_name,
-      status: l.status,
-      planned_qty: l.planned_qty,
-      total_pieces: l.planned_qty,
-      total_dozens: round4(l.planned_qty / 12),
-      gross_amount: l.labour_cost,
-      held_amount: 0,
-      payable_amount: 0,
-      paid_amount: 0,
-      packer_outstanding: l.packer_outstanding,
-      pending_alteration: l.open_alteration_qty,
-      defective_pieces: l.defective_qty,
-    })),
+    by_product: variance.rows.map((r) => {
+      const rows = ledger.filter((e) => e.productId === r.product_id);
+      return {
+        product_name: r.name,
+        sku: r.sku,
+        entries: r.lot_count,
+        gross_amount: r.total_labour_cost,
+        held_amount: round2(rows.reduce((a, e) => a.plus(dec(e.heldAmount)), new Decimal(0))),
+        payable_amount: round2(rows.reduce((a, e) => a.plus(dec(e.payableAmount)), new Decimal(0))),
+        paid_amount: round2(rows.reduce((a, e) => a.plus(dec(e.paidAmount)), new Decimal(0))),
+      };
+    }),
+    by_lot: wip.rows.map((l) => {
+      const rows = ledger.filter((e) => e.lotId === l.lot_id);
+      return {
+        lot_id: l.lot_id,
+        lot_number: l.lot_number,
+        product_name: l.product_name,
+        cutter_name: l.cutter_name,
+        status: l.status,
+        planned_qty: l.planned_qty,
+        total_pieces: l.planned_qty,
+        total_dozens: round4(l.planned_qty / 12),
+        gross_amount: round2(rows.reduce((a, e) => a.plus(dec(e.grossAmount)), new Decimal(0))),
+        net_amount: l.labour_cost,
+        held_amount: round2(rows.reduce((a, e) => a.plus(dec(e.heldAmount)), new Decimal(0))),
+        payable_amount: round2(rows.reduce((a, e) => a.plus(dec(e.payableAmount)), new Decimal(0))),
+        paid_amount: round2(rows.reduce((a, e) => a.plus(dec(e.paidAmount)), new Decimal(0))),
+        packer_outstanding: l.packer_outstanding,
+        pending_alteration: l.open_alteration_qty,
+        defective_pieces: l.defective_qty,
+      };
+    }),
     by_worker: workerStmt.rows.map((w) => ({
       worker_id: w.worker_id,
       code: w.worker_code,

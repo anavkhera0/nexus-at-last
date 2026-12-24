@@ -3,8 +3,11 @@ import assert from 'node:assert/strict';
 import {
   buildLotSnapshot,
   calculateStageWage,
+  computeCappedPenaltyDeduction,
   convertRateBasis,
+  evaluateStageFlowWarnings,
   getProductOrderedSizes,
+  resolveBaseStageRateFromSnapshot,
   resolveEffectiveStageRate,
   resolveRateFromLotSnapshot,
 } from './rates.ts';
@@ -261,3 +264,109 @@ describe('WLO Payment Settlement & CSV Export', () => {
     assert.ok(csv.includes('"Raju, Stitcher","Line ""1""\nNote"'));
   });
 });
+
+describe('WLO Workflow Guards, Snapshot Safety & Capped Penalty Math', () => {
+  it('refuses to leak another worker override and resolveBaseStageRateFromSnapshot skips overrides', () => {
+    const onlyVip = [
+      {
+        rate_id: 'r_vip',
+        stage: 'STITCHING' as const,
+        worker_category: 'STITCHER' as const,
+        worker_id: 'wrk_vip',
+        size_code: null,
+        rate_basis: 'PER_DOZEN' as const,
+        rate: 200,
+        rate_per_dozen: 200,
+        rate_per_piece: 16.6667,
+        delta_amount: 0,
+        alteration_rate: 50,
+        pricing_mode: 'FIXED_OVERRIDE' as const,
+        source: 'PRODUCT_WORKER',
+        explain: 'VIP rate',
+      },
+    ];
+    assert.throws(
+      () => resolveRateFromLotSnapshot(onlyVip, { stage: 'STITCHING', workerId: 'wrk_other', sizeCode: 'M' }),
+      /RATE_NOT_CONFIGURED/
+    );
+    assert.equal(resolveBaseStageRateFromSnapshot(onlyVip, 'STITCHING'), null);
+
+    const mixed = [
+      ...onlyVip,
+      {
+        rate_id: 'r_base',
+        stage: 'STITCHING' as const,
+        worker_category: 'STITCHER' as const,
+        worker_id: null,
+        size_code: null,
+        rate_basis: 'PER_DOZEN' as const,
+        rate: 144,
+        rate_per_dozen: 144,
+        rate_per_piece: 12,
+        delta_amount: 0,
+        alteration_rate: 36,
+        pricing_mode: 'INHERIT_GROUP' as const,
+        source: 'PRODUCT_BASE',
+        explain: 'Base group rate',
+      },
+    ];
+    assert.equal(resolveBaseStageRateFromSnapshot(mixed, 'STITCHING')?.rate, 144);
+  });
+
+  it('flags STAGE_ORDER_WARNING and SIZE_QTY_EXCEEDED and skips Printing when disabled', () => {
+    const w1 = evaluateStageFlowWarnings({
+      stage: 'STITCHING',
+      qty: 60,
+      sizeCode: 'M',
+      workflow: { CUTTING: true, PRINTING: false, STITCHING: true, PACKING: true },
+      lotSizes: { M: 50, L: 50 },
+      existingStageTotals: { CUTTING: 40, PRINTING: 0, STITCHING: 0 },
+      existingSizeStageQty: 0,
+    });
+    assert.ok(w1.some((w) => w.code === 'STAGE_ORDER_WARNING' && w.upstream_stage === 'CUTTING'));
+    assert.ok(w1.some((w) => w.code === 'SIZE_QTY_EXCEEDED' && w.size_code === 'M'));
+
+    const w2 = evaluateStageFlowWarnings({
+      stage: 'STITCHING',
+      qty: 40,
+      sizeCode: 'M',
+      workflow: { CUTTING: true, PRINTING: false, STITCHING: true, PACKING: true },
+      lotSizes: { M: 50, L: 50 },
+      existingStageTotals: { CUTTING: 40, PRINTING: 0, STITCHING: 0 },
+      existingSizeStageQty: 0,
+    });
+    assert.equal(w2.length, 0);
+  });
+
+  it('caps penalty deductions at unpaid earnings and marks unattributed cleanly', () => {
+    const applied = computeCappedPenaltyDeduction({
+      requestedPenalty: 50,
+      hasTargetLedgerRow: true,
+      grossAmount: 500,
+      currentPenalty: 0,
+      paidAmount: 200,
+    });
+    assert.equal(applied.attributionStatus, 'APPLIED');
+    assert.equal(applied.actualDeducted, 50);
+    assert.equal(applied.nextNetAmount, 450);
+
+    const capped = computeCappedPenaltyDeduction({
+      requestedPenalty: 400,
+      hasTargetLedgerRow: true,
+      grossAmount: 500,
+      currentPenalty: 0,
+      paidAmount: 350,
+    });
+    assert.equal(capped.attributionStatus, 'CAPPED_AT_UNPAID');
+    assert.equal(capped.actualDeducted, 150);
+    assert.equal(capped.nextNetAmount, 350); // Never drops below paidAmount
+
+    const unattr = computeCappedPenaltyDeduction({
+      requestedPenalty: 100,
+      hasTargetLedgerRow: false,
+    });
+    assert.equal(unattr.attributionStatus, 'UNATTRIBUTED');
+    assert.equal(unattr.actualDeducted, 0);
+  });
+});
+

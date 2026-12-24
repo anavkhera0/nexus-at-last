@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { Eye } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Eye, Search } from 'lucide-react';
 import { useNexusStore } from '../../hooks/useNexusStore';
 import { apiRequest } from '../../lib/api';
 import { basisLabel, categoryLabel, formatCurrency, formatDate, formatNumber, stageLabel } from '../../lib/validation';
@@ -87,13 +87,16 @@ interface WorkerLedgerDetail {
 }
 
 export function WorkerPayView() {
-  const { session, companyEpoch, notify } = useNexusStore();
+  const { session, companyEpoch, notify, navigateTo, navigationTarget, clearNavigationTarget } = useNexusStore();
   const [tab, setTab] = useState<'summary' | 'earnings' | 'holds'>('summary');
   const [workers, setWorkers] = useState<WorkerSummary[]>([]);
   const [earnings, setEarnings] = useState<EarningRow[]>([]);
   const [holds, setHolds] = useState<HoldRow[]>([]);
   const [releaseTarget, setReleaseTarget] = useState<HoldRow | null>(null);
   const [releaseReason, setReleaseReason] = useState('');
+
+  const [search, setSearch] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState('ALL');
 
   // Worker Ledger Detail Modal
   const [ledgerWorker, setLedgerWorker] = useState<WorkerSummary | null>(null);
@@ -102,33 +105,53 @@ export function WorkerPayView() {
   const [ledgerTab, setLedgerTab] = useState<'earnings' | 'holds' | 'advances' | 'payments'>('earnings');
 
   const load = useCallback(async () => {
-    const [wRes, eRes, hRes] = await Promise.all([
-      apiRequest<{ workers: WorkerSummary[] }>('/workers'),
-      apiRequest<{ earnings: EarningRow[] }>('/earnings'),
-      apiRequest<{ holds: HoldRow[] }>('/holds'),
-    ]);
-    setWorkers(wRes.workers);
-    setEarnings(eRes.earnings);
-    setHolds(hRes.holds);
-  }, []);
+    try {
+      const [wRes, eRes, hRes] = await Promise.all([
+        apiRequest<{ workers: WorkerSummary[] }>('/workers'),
+        apiRequest<{ earnings: EarningRow[] }>('/earnings'),
+        apiRequest<{ holds: HoldRow[] }>('/holds'),
+      ]);
+      setWorkers(wRes.workers);
+      setEarnings(eRes.earnings);
+      setHolds(hRes.holds);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to load worker pay records');
+    }
+  }, [notify]);
 
   useEffect(() => {
     void load();
   }, [companyEpoch, session?.active_company?.company_id, load]);
 
-  const openWorkerLedger = async (w: WorkerSummary) => {
-    setLedgerWorker(w);
-    setLedgerTab('earnings');
-    setLedgerLoading(true);
-    try {
-      const detail = await apiRequest<WorkerLedgerDetail>(`/workers/${w.worker_id}/ledger`);
-      setLedgerDetail(detail);
-    } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Could not load worker ledger');
-    } finally {
-      setLedgerLoading(false);
+  const openWorkerLedger = useCallback(
+    async (w: WorkerSummary) => {
+      setLedgerWorker(w);
+      setLedgerTab('earnings');
+      setLedgerLoading(true);
+      try {
+        const detail = await apiRequest<WorkerLedgerDetail>(`/workers/${w.worker_id}/ledger`);
+        setLedgerDetail(detail);
+      } catch (err) {
+        notify('error', err instanceof Error ? err.message : 'Could not load worker ledger');
+      } finally {
+        setLedgerLoading(false);
+      }
+    },
+    [notify]
+  );
+
+  useEffect(() => {
+    if (!navigationTarget || navigationTarget.view !== 'worker-pay') return;
+    if (navigationTarget.subTab === 'summary' || navigationTarget.subTab === 'earnings' || navigationTarget.subTab === 'holds') {
+      setTab(navigationTarget.subTab);
     }
-  };
+    if (navigationTarget.search !== undefined) setSearch(navigationTarget.search);
+    if (navigationTarget.workerId && workers.length > 0) {
+      const match = workers.find((w) => w.worker_id === navigationTarget.workerId);
+      if (match) void openWorkerLedger(match);
+    }
+    clearNavigationTarget();
+  }, [navigationTarget, workers, openWorkerLedger, clearNavigationTarget]);
 
   const manualRelease = async () => {
     if (!releaseTarget) return;
@@ -151,6 +174,41 @@ export function WorkerPayView() {
   };
 
   const canManualRelease = Boolean(session?.active_company?.permissions.manualReleaseHolds);
+
+  const filteredWorkers = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return workers.filter((w) => {
+      if (categoryFilter !== 'ALL' && w.primary_category !== categoryFilter) return false;
+      if (!q) return true;
+      return w.name.toLowerCase().includes(q) || w.code.toLowerCase().includes(q) || w.primary_category.toLowerCase().includes(q);
+    });
+  }, [workers, search, categoryFilter]);
+
+  const filteredEarnings = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return earnings.filter((e) => {
+      if (categoryFilter !== 'ALL' && e.primary_category !== categoryFilter) return false;
+      if (!q) return true;
+      return (
+        e.worker_name.toLowerCase().includes(q) ||
+        e.lot_number.toLowerCase().includes(q) ||
+        e.product_name.toLowerCase().includes(q) ||
+        e.stage.toLowerCase().includes(q)
+      );
+    });
+  }, [earnings, search, categoryFilter]);
+
+  const filteredHolds = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return holds.filter((h) => {
+      if (!q) return true;
+      return (
+        h.worker_name.toLowerCase().includes(q) ||
+        h.lot_number.toLowerCase().includes(q) ||
+        h.product_name.toLowerCase().includes(q)
+      );
+    });
+  }, [holds, search]);
 
   return (
     <div className="space-y-5">
@@ -186,6 +244,33 @@ export function WorkerPayView() {
         </div>
       </div>
 
+      {/* Search & Category Filter */}
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="relative flex-1 min-w-[200px]">
+          <Search className="w-3.5 h-3.5 text-[#9aa5b4] absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            className="w-full h-9 pl-8 pr-3 bg-[#151921] border border-[#262d38] rounded text-xs text-[#e6edf3] focus:outline-none focus:border-[#3b82f6]"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Filter by worker, code, lot, or product..."
+          />
+        </div>
+        {tab !== 'holds' && (
+          <select
+            aria-label="Filter by worker category"
+            className="h-9 px-2.5 bg-[#151921] border border-[#262d38] rounded text-xs text-[#e6edf3]"
+            value={categoryFilter}
+            onChange={(e) => setCategoryFilter(e.target.value)}
+          >
+            <option value="ALL">All Categories</option>
+            <option value="CUTTER">Cutter</option>
+            <option value="PRINTING_WORKER">Printer</option>
+            <option value="STITCHER">Stitcher</option>
+            <option value="PACKER">Packer</option>
+          </select>
+        )}
+      </div>
+
       {tab === 'summary' && (
         <div className="border border-[#262d38] rounded-md bg-[#151921] overflow-x-auto">
           <table className="w-full text-xs">
@@ -203,7 +288,7 @@ export function WorkerPayView() {
               </tr>
             </thead>
             <tbody className="divide-y divide-[#262d38]">
-              {workers.map((w) => (
+              {filteredWorkers.map((w) => (
                 <tr key={w.worker_id} className="hover:bg-[#1b2029]/60">
                   <td className="px-4 py-3 font-medium text-[#e6edf3]">
                     {w.name} <span className="font-mono text-[#6b7685]">· {w.code}</span>
@@ -230,10 +315,10 @@ export function WorkerPayView() {
                   </td>
                 </tr>
               ))}
-              {workers.length === 0 && (
+              {filteredWorkers.length === 0 && (
                 <tr>
                   <td colSpan={9} className="px-4 py-10 text-center text-[#9aa5b4]">
-                    No active workers configured yet.
+                    No matching workers found.
                   </td>
                 </tr>
               )}
@@ -260,11 +345,18 @@ export function WorkerPayView() {
               </tr>
             </thead>
             <tbody className="divide-y divide-[#262d38]">
-              {earnings.map((e) => (
-                <tr key={e.earning_id} className="hover:bg-[#1b2029]/60">
+              {filteredEarnings.map((e) => (
+                <tr key={e.earning_id} className={`hover:bg-[#1b2029]/60 ${e.status === 'REVERSED' ? 'opacity-60' : ''}`}>
                   <td className="px-4 py-2.5 font-medium text-[#e6edf3]">{e.worker_name}</td>
                   <td className="px-4 py-2.5">
-                    <span className="font-mono text-[#e6edf3]">{e.lot_number}</span> · {e.product_name}
+                    <button
+                      type="button"
+                      onClick={() => navigateTo({ view: 'lots', search: e.lot_number })}
+                      className="font-mono text-[#93c5fd] hover:underline"
+                    >
+                      {e.lot_number}
+                    </button>{' '}
+                    · {e.product_name}
                   </td>
                   <td className="px-4 py-2.5 text-[#9aa5b4]">
                     {stageLabel(e.stage)} · {e.source_type}
@@ -287,10 +379,10 @@ export function WorkerPayView() {
                   <td className="px-4 py-2.5 text-[#9aa5b4]">{e.status.replace('_', ' ')}</td>
                 </tr>
               ))}
-              {earnings.length === 0 && (
+              {filteredEarnings.length === 0 && (
                 <tr>
                   <td colSpan={10} className="px-4 py-10 text-center text-[#9aa5b4]">
-                    No earnings recorded yet.
+                    No matching earnings recorded.
                   </td>
                 </tr>
               )}
@@ -314,12 +406,19 @@ export function WorkerPayView() {
               </tr>
             </thead>
             <tbody className="divide-y divide-[#262d38]">
-              {holds.map((h) => (
+              {filteredHolds.map((h) => (
                 <tr key={h.hold_id} className="hover:bg-[#1b2029]/60">
                   <td className="px-4 py-3">
                     <div className="font-medium text-[#e6edf3]">{h.worker_name}</div>
                     <div className="text-[11px] font-mono text-[#9aa5b4]">
-                      {h.lot_number} · {h.product_name}
+                      <button
+                        type="button"
+                        onClick={() => navigateTo({ view: 'lots', search: h.lot_number })}
+                        className="text-[#93c5fd] hover:underline"
+                      >
+                        {h.lot_number}
+                      </button>{' '}
+                      · {h.product_name}
                     </div>
                   </td>
                   <td className="px-4 py-3 text-right font-mono tabular-nums">
@@ -355,10 +454,10 @@ export function WorkerPayView() {
                   </td>
                 </tr>
               ))}
-              {holds.length === 0 && (
+              {filteredHolds.length === 0 && (
                 <tr>
                   <td colSpan={7} className="px-4 py-10 text-center text-[#9aa5b4]">
-                    No hold records found.
+                    No matching hold records found.
                   </td>
                 </tr>
               )}
@@ -385,23 +484,23 @@ export function WorkerPayView() {
             <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 p-3 bg-[#0e1116] border border-[#262d38] rounded">
               <div>
                 <div className="text-[10px] text-[#9aa5b4]">Total Earned</div>
-                <div className="font-mono font-semibold text-[#e6edf3]">{formatCurrency(ledgerWorker?.total_earned ?? 0)}</div>
+                <div className="font-mono font-semibold text-[#e6edf3]">{formatCurrency(ledgerDetail.worker.total_earned ?? 0)}</div>
               </div>
               <div>
                 <div className="text-[10px] text-[#9aa5b4]">Held</div>
-                <div className="font-mono font-semibold text-amber-300">{formatCurrency(ledgerWorker?.total_held ?? 0)}</div>
+                <div className="font-mono font-semibold text-amber-300">{formatCurrency(ledgerDetail.worker.total_held ?? 0)}</div>
               </div>
               <div>
                 <div className="text-[10px] text-[#9aa5b4]">Payable</div>
-                <div className="font-mono font-semibold text-[#93c5fd]">{formatCurrency(ledgerWorker?.total_payable ?? 0)}</div>
+                <div className="font-mono font-semibold text-[#93c5fd]">{formatCurrency(ledgerDetail.worker.total_payable ?? 0)}</div>
               </div>
               <div>
                 <div className="text-[10px] text-[#9aa5b4]">Paid</div>
-                <div className="font-mono font-semibold text-emerald-300">{formatCurrency(ledgerWorker?.total_paid ?? 0)}</div>
+                <div className="font-mono font-semibold text-emerald-300">{formatCurrency(ledgerDetail.worker.total_paid ?? 0)}</div>
               </div>
               <div>
                 <div className="text-[10px] text-[#9aa5b4]">Open Advance</div>
-                <div className="font-mono font-semibold text-[#e6edf3]">{formatCurrency(ledgerWorker?.advance_balance ?? 0)}</div>
+                <div className="font-mono font-semibold text-[#e6edf3]">{formatCurrency(ledgerDetail.worker.advance_balance ?? 0)}</div>
               </div>
             </div>
 

@@ -18,6 +18,9 @@ export type CompanyPermissions = {
   manageProduction: boolean;
   manageHolds: boolean;
   manualReleaseHolds: boolean;
+  overrideAdvanceRecoveryCap?: boolean;
+  overrideWorkflowWarnings?: boolean;
+  reverseEntries?: boolean;
   managePayments: boolean;
   manageAdvances: boolean;
   viewReports: boolean;
@@ -142,6 +145,7 @@ export interface ReasonMaster {
   name: string;
   penalty_mode: 'NONE' | 'FIXED' | 'PER_PIECE';
   penalty_amount: number;
+  default_penalty_rule_id?: string | null;
   active: number;
 }
 

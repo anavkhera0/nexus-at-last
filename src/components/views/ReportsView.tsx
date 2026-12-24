@@ -121,6 +121,7 @@ interface VarianceRow {
   total_labour_cost: number;
   effective_actual_per_doz: number;
   effective_actual_per_pc: number;
+  has_per_lot_stage?: boolean;
   stages: Array<{
     stage: string;
     group_baseline_per_doz: number;
@@ -753,7 +754,14 @@ export function ReportsView() {
                           {p.lot_count} · {formatNumber(p.total_pieces)}
                         </td>
                         <td className="px-3 py-2.5 text-right font-mono">{formatCurrency(p.group_baseline_per_doz)}</td>
-                        <td className="px-3 py-2.5 text-right font-mono">{formatCurrency(p.snapshot_per_doz)}</td>
+                        <td className="px-3 py-2.5 text-right font-mono">
+                          {formatCurrency(p.snapshot_per_doz)}
+                          {p.has_per_lot_stage && (
+                            <div className="text-[10px] text-amber-300 font-sans" title="Excludes lump-sum PER_LOT stage(s) from /doz average">
+                              excl. per-lot
+                            </div>
+                          )}
+                        </td>
                         <td className={`px-3 py-2.5 text-right font-mono ${p.variance_per_doz > 0 ? 'text-amber-300' : 'text-emerald-300'}`}>
                           {p.variance_per_doz >= 0 ? `+${formatCurrency(p.variance_per_doz)}` : formatCurrency(p.variance_per_doz)}
                         </td>
