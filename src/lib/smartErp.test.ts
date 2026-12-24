@@ -1,21 +1,30 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  aggregateStitcherTotals,
   alertSignature,
   buildDatePresetRange,
   buildExportFilename,
   buildWorkerSummaryText,
   companyScopedStorageKey,
   computeEvenSizeSplit,
+  computeLotAgeDays,
+  computeMaxFlaggableAlteration,
+  computeRemainingBySizeForStage,
   computeSteppedNumber,
   createIdempotencyKey,
+  estimateLotLabourCost,
   filterAndRankCommands,
   formatDozenHint,
+  getMissingBaseRateStages,
   inferAlertTarget,
+  isLotLockedStatus,
   normalizeAlertLevel,
   rankSmartAlerts,
+  resolveLotNextAction,
   sanitizeCsvCell,
   suggestCompanyShortCode,
+  validateCustomStitcherAllocations,
   type CommandPaletteItem,
 } from './smartErp';
 
@@ -114,4 +123,120 @@ test('suggestCompanyShortCode, buildDatePresetRange, computeEvenSizeSplit, summa
   const k2 = createIdempotencyKey('pay');
   assert.ok(k1.startsWith('pay_'));
   assert.notEqual(k1, k2);
+
+  const est = estimateLotLabourCost(
+    120,
+    { CUTTING: true, PRINTING: false, STITCHING: true, PACKING: true },
+    0,
+    [
+      { stage: 'CUTTING', rate_basis: 'PER_DOZEN', rate: 12 },
+      { stage: 'STITCHING', rate_basis: 'PER_PIECE', rate: 5 },
+      { stage: 'PACKING', rate_basis: 'PER_LOT', rate: 100 },
+    ]
+  );
+  assert.equal(est.total, 820);
+  assert.equal(est.perDozen, 82);
+  assert.deepEqual(est.missingStages, []);
+
+  const estMissing = estimateLotLabourCost(60, undefined, 1, [
+    { stage: 'CUTTING', rate_basis: 'PER_DOZEN', rate: 10 },
+  ]);
+  assert.deepEqual(estMissing.missingStages, ['PRINTING', 'STITCHING', 'PACKING']);
+
+  assert.equal(computeLotAgeDays('2026-12-20T00:00:00.000Z', new Date('2026-12-24T12:00:00.000Z')), 4);
+  assert.equal(computeLotAgeDays(null), 0);
 });
+
+test('lot operations helpers aggregate stitchers, sizes, flags, allocations, and next action', () => {
+  assert.equal(isLotLockedStatus('COMPLETED'), true);
+  assert.equal(isLotLockedStatus('CLOSED'), true);
+  assert.equal(isLotLockedStatus('IN_PROGRESS'), false);
+
+  const agg = aggregateStitcherTotals([
+    { worker_id: 'w1', worker_name: 'Ali', worker_code: 'ST-01', qty: 40 },
+    { worker_id: 'w2', worker_name: 'Bala', worker_code: 'ST-02', qty: 30 },
+    { worker_id: 'w1', worker_name: 'Ali', worker_code: 'ST-01', qty: 20 },
+  ]);
+  assert.deepEqual(
+    agg.map((a) => [a.worker_id, a.qty]),
+    [
+      ['w1', 60],
+      ['w2', 30],
+    ]
+  );
+
+  const sizeProg = computeRemainingBySizeForStage(
+    { S: 20, M: 30, L: 50 },
+    [
+      { stage: 'CUTTING', size_code: 'S', assigned_qty: 20, status: 'COMPLETED' },
+      { stage: 'CUTTING', size_code: 'M', assigned_qty: 10, status: 'COMPLETED' },
+      { stage: 'CUTTING', size_code: 'M', assigned_qty: 15, status: 'REVERSED' },
+      { stage: 'CUTTING', size_code: 'ALL', assigned_qty: 5, status: 'COMPLETED' },
+    ],
+    'CUTTING'
+  );
+  assert.equal(sizeProg.lotWideLogged, 5);
+  assert.deepEqual(
+    sizeProg.rows.map((r) => [r.size, r.logged, r.remaining]),
+    [
+      ['S', 20, 0],
+      ['M', 10, 20],
+      ['L', 0, 50],
+    ]
+  );
+
+  assert.deepEqual(
+    computeMaxFlaggableAlteration(10, [
+      { qty: 4, returned_qty: 1, status: 'PARTIALLY_RETURNED' },
+      { qty: 5, returned_qty: 5, status: 'CORRECTED_RETURNED' },
+    ]),
+    { alreadyFlagged: 3, maxAllowable: 7 }
+  );
+
+  assert.equal(validateCustomStitcherAllocations([{ stitcher_id: 'w1', qty: 3 }, { stitcher_id: 'w2', qty: 2 }], 5).valid, true);
+  assert.equal(validateCustomStitcherAllocations([{ stitcher_id: 'w1', qty: 3 }], 5).valid, false);
+  assert.equal(validateCustomStitcherAllocations([{ stitcher_id: 'w1', qty: -1 }], 0).valid, false);
+
+  assert.equal(
+    resolveLotNextAction({
+      lot_id: 'l1',
+      lot_number: 'LOT-001',
+      status: 'IN_PROGRESS',
+      printing_applicable: 0,
+      stage_progress: { CUTTING: 60, STITCHING: 0, PACKING: 0 },
+    }).stage,
+    'STITCHING'
+  );
+  assert.equal(
+    resolveLotNextAction({
+      lot_id: 'l1',
+      lot_number: 'LOT-001',
+      status: 'IN_PROGRESS',
+      printing_applicable: 0,
+      stage_progress: { CUTTING: 60, STITCHING: 60, PACKING: 60 },
+      packer_outstanding: 4,
+    }).view,
+    'packer-balance'
+  );
+  assert.equal(
+    resolveLotNextAction({
+      lot_id: 'l1',
+      lot_number: 'LOT-001',
+      status: 'IN_PROGRESS',
+      printing_applicable: 0,
+      stage_progress: { CUTTING: 60, STITCHING: 60, PACKING: 60 },
+      packer_outstanding: 0,
+      pending_alteration: 0,
+      completion_gate: { eligible: true, blockers: [] },
+    }).kind,
+    'complete'
+  );
+  assert.deepEqual(
+    getMissingBaseRateStages({
+      printing_applicable: 0,
+      rates: [{ stage: 'CUTTING', rate_basis: 'PER_DOZEN', rate: 10 }],
+    }),
+    ['STITCHING', 'PACKING']
+  );
+});
+

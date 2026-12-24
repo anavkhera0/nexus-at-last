@@ -1,13 +1,19 @@
 import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Layers, RotateCcw, Search } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Layers, Lock, RefreshCw, RotateCcw, Search } from 'lucide-react';
 import { useNexusStore } from '../../hooks/useNexusStore';
-import { ApiError, apiRequest, getCachedApi } from '../../lib/api';
+import { ApiError, apiRequest, createIdempotencyKey, getCachedApi } from '../../lib/api';
 import {
   computeProportionalStitcherSplits,
   computeRemainingStageQty,
   resolveDefectPenaltyPreview,
   suggestOpenSize,
 } from '../../lib/autofill';
+import {
+  aggregateStitcherTotals,
+  computeRemainingBySizeForStage,
+  isLotLockedStatus,
+  validateCustomStitcherAllocations,
+} from '../../lib/smartErp';
 import {
   basisLabel,
   categoryLabel,
@@ -92,12 +98,6 @@ interface WorkflowWarning {
   message: string;
 }
 
-function makeIdempKey(): string {
-  return typeof crypto !== 'undefined' && crypto.randomUUID
-    ? crypto.randomUUID()
-    : `idp-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-}
-
 export function ProductionView() {
   const { session, companyEpoch, notify, setActiveView, navigateTo, navigationTarget, clearNavigationTarget } = useNexusStore();
   const [lots, setLots] = useState<LotRow[]>(
@@ -113,8 +113,13 @@ export function ProductionView() {
     (getCachedApi<{ rules: DefectPenaltyRule[] }>('/defect-penalty-rules')?.rules ?? []).filter((r) => r.active === 1)
   );
   const [lotStitchers, setLotStitchers] = useState<LotStitcherRow[]>([]);
+  const [stitcherRefreshTick, setStitcherRefreshTick] = useState(0);
 
-  const [lotId, setLotId] = useState(() => getCachedApi<{ lots: LotRow[] }>('/lots')?.lots?.[0]?.lot_id ?? '');
+  const [lotId, setLotId] = useState(() => {
+    const cached = getCachedApi<{ lots: LotRow[] }>('/lots')?.lots ?? [];
+    const active = cached.find((l) => !isLotLockedStatus(l.status));
+    return active?.lot_id ?? cached[0]?.lot_id ?? '';
+  });
   const [stage, setStage] = useState<ProductionStage>('STITCHING');
   const [workerId, setWorkerId] = useState('');
   const [sizeCode, setSizeCode] = useState('ALL');
@@ -136,7 +141,8 @@ export function ProductionView() {
   const [canOverrideWarning, setCanOverrideWarning] = useState(false);
   const [overrideReason, setOverrideReason] = useState('');
   const [submitting, setSubmitting] = useState(false);
-  const submitKeyRef = useRef<string>(makeIdempKey());
+  const [refreshing, setRefreshing] = useState(false);
+  const submitKeyRef = useRef<string>(createIdempotencyKey('prod'));
 
   // Reverse entry modal
   const [reverseTarget, setReverseTarget] = useState<{ lotNumber: string; assignment: LotAssignment } | null>(null);
@@ -156,23 +162,39 @@ export function ProductionView() {
   const canOverrideWorkflow = Boolean(session?.active_company?.permissions.overrideWorkflowWarnings);
   const canReverseEntries = Boolean(session?.active_company?.permissions.reverseEntries);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (opts?: { fresh?: boolean }) => {
+    const reqOpts = opts?.fresh ? { fresh: true } : undefined;
     try {
       const [lRes, wRes, rRes, dRes] = await Promise.all([
-        apiRequest<{ lots: LotRow[] }>('/lots'),
-        apiRequest<{ workers: WorkerRow[] }>('/workers'),
-        apiRequest<{ reasons: ReasonMaster[] }>('/reasons'),
-        apiRequest<{ rules: DefectPenaltyRule[] }>('/defect-penalty-rules'),
+        apiRequest<{ lots: LotRow[] }>('/lots', reqOpts),
+        apiRequest<{ workers: WorkerRow[] }>('/workers', reqOpts),
+        apiRequest<{ reasons: ReasonMaster[] }>('/reasons', reqOpts),
+        apiRequest<{ rules: DefectPenaltyRule[] }>('/defect-penalty-rules', reqOpts),
       ]);
       setLots(lRes.lots);
       setWorkers(wRes.workers);
       setReasons(rRes.reasons.filter((r) => r.active === 1));
       setPenaltyRules(dRes.rules.filter((r) => r.active === 1));
-      setLotId((prev) => prev || (lRes.lots.length > 0 ? lRes.lots[0].lot_id : ''));
+      setLotId((prev) => {
+        if (prev && lRes.lots.some((l) => l.lot_id === prev)) return prev;
+        const firstActive = lRes.lots.find((l) => !isLotLockedStatus(l.status));
+        return firstActive?.lot_id ?? lRes.lots[0]?.lot_id ?? '';
+      });
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to load production floor data');
     }
   }, [notify]);
+
+  const handleManualRefresh = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await load({ fresh: true });
+      setStitcherRefreshTick((t) => t + 1);
+    } finally {
+      setRefreshing(false);
+    }
+  };
 
   useEffect(() => {
     if (!session?.active_company) return;
@@ -182,6 +204,7 @@ export function ProductionView() {
   useEffect(() => {
     if (!navigationTarget || navigationTarget.view !== 'production') return;
     if (navigationTarget.lotId) setLotId(navigationTarget.lotId);
+    if (navigationTarget.stage) setStage(navigationTarget.stage);
     if (navigationTarget.search !== undefined) setHistorySearch(navigationTarget.search);
     clearNavigationTarget();
   }, [navigationTarget, clearNavigationTarget]);
@@ -190,10 +213,11 @@ export function ProductionView() {
   useEffect(() => {
     setWorkflowWarnings([]);
     setOverrideReason('');
-    submitKeyRef.current = makeIdempKey();
+    submitKeyRef.current = createIdempotencyKey('prod');
   }, [lotId, stage, workerId, sizeCode, eligibleQty, assignedQty, acceptedQty, alterationQty, defectiveQty]);
 
   const selectedLot = useMemo(() => lots.find((l) => l.lot_id === lotId) ?? null, [lots, lotId]);
+  const isLotLocked = isLotLockedStatus(selectedLot?.status);
   const printingAllowed = selectedLot
     ? selectedLot.workflow
       ? selectedLot.workflow.PRINTING !== false
@@ -231,15 +255,15 @@ export function ProductionView() {
     }
 
     let cancelled = false;
-    apiRequest<{ stitchers: LotStitcherRow[] }>(`/lots/${lotId}/stitchers`)
+    apiRequest<{ stitchers: LotStitcherRow[] }>(`/lots/${lotId}/stitchers`, { fresh: stitcherRefreshTick > 0 })
       .then((res) => {
         if (cancelled) return;
-        const unique = Array.from(new Map(res.stitchers.map((s) => [s.worker_id, s])).values());
-        setLotStitchers(unique);
-        if (unique.length === 1) {
-          setSelectedStitcherId(unique[0].worker_id);
+        const aggregated = aggregateStitcherTotals(res.stitchers);
+        setLotStitchers(aggregated);
+        if (aggregated.length === 1) {
+          setSelectedStitcherId(aggregated[0].worker_id);
         } else {
-          setSelectedStitcherId((prev) => (unique.some((u) => u.worker_id === prev) ? prev : ''));
+          setSelectedStitcherId((prev) => (aggregated.some((u) => u.worker_id === prev) ? prev : ''));
         }
       })
       .catch(() => {
@@ -252,7 +276,7 @@ export function ProductionView() {
     return () => {
       cancelled = true;
     };
-  }, [lotId, stage]);
+  }, [lotId, stage, stitcherRefreshTick]);
 
   const distinctStitchers = lotStitchers;
   const lotPlannedQty = selectedLot?.planned_qty ?? selectedLot?.total_pieces ?? 0;
@@ -276,6 +300,10 @@ export function ProductionView() {
     () => computeRemainingStageQty(lotPlannedQty, activeAssignments, stage),
     [lotPlannedQty, activeAssignments, stage]
   );
+  const perSizeStageProgress = useMemo(
+    () => computeRemainingBySizeForStage(selectedLot?.sizes, activeAssignments, stage),
+    [selectedLot?.sizes, activeAssignments, stage]
+  );
   const openSizeSuggestion = useMemo(
     () => suggestOpenSize(selectedLot?.sizes ?? {}, activeAssignments, stage),
     [selectedLot?.sizes, activeAssignments, stage]
@@ -284,6 +312,24 @@ export function ProductionView() {
   const remainingStageCapacity = stageRemaining.remainingQty;
   const currentEntryQty = stage === 'PACKING' ? assignedQty : eligibleQty;
   const exceedsStageCapacity = lotPlannedQty > 0 && currentEntryQty > remainingStageCapacity;
+
+  const stitcherAllocationTarget = alterationQty > 0 ? alterationQty : defectiveQty;
+  const enteredStitcherAllocs = useMemo(
+    () =>
+      distinctStitchers.map((s) => ({
+        stitcher_id: s.worker_id,
+        qty: Math.floor(Number(stitcherSplits[s.worker_id] || 0)),
+      })),
+    [distinctStitchers, stitcherSplits]
+  );
+  const hasAnyCustomSplit = useMemo(
+    () => enteredStitcherAllocs.some((a) => a.qty > 0),
+    [enteredStitcherAllocs]
+  );
+  const stitcherAllocValidation = useMemo(
+    () => validateCustomStitcherAllocations(enteredStitcherAllocs, stitcherAllocationTarget),
+    [enteredStitcherAllocs, stitcherAllocationTarget]
+  );
 
   const defectPenaltyPreview = useMemo(
     () =>
@@ -312,10 +358,26 @@ export function ProductionView() {
     setAcceptedQty(assignedQty);
     setAlterationQty(0);
     setDefectiveQty(0);
+    setStitcherSplits({});
   };
 
   const applyProportionalSplits = () => {
-    setStitcherSplits(computeProportionalStitcherSplits(distinctStitchers, alterationQty));
+    setStitcherSplits(computeProportionalStitcherSplits(distinctStitchers, stitcherAllocationTarget));
+  };
+
+  const selectSizeWithRemaining = (size: string, remaining: number) => {
+    setSizeCode(size);
+    if (remaining > 0) {
+      if (stage === 'PACKING') {
+        setAssignedQty(remaining);
+        setAcceptedQty(remaining);
+        setAlterationQty(0);
+        setDefectiveQty(0);
+        setStitcherSplits({});
+      } else {
+        setEligibleQty(remaining);
+      }
+    }
   };
 
   // Debounced Live Wage & Hold Preview Effect (~250ms)
@@ -361,6 +423,10 @@ export function ProductionView() {
 
   const executeSubmit = async (allowOverride: boolean) => {
     if (submitting) return;
+    if (isLotLocked) {
+      notify('error', `Lot ${selectedLot?.lot_number ?? ''} is ${selectedLot?.status} and locked for edits.`);
+      return;
+    }
     if (!lotId || !workerId) {
       notify('error', 'Select both a Lot and an eligible Worker.');
       return;
@@ -393,20 +459,20 @@ export function ProductionView() {
           ...(allowOverride ? { allow_warning_override: true, override_reason: overrideReason.trim() } : {}),
         };
 
-        if (alterationQty > 0 && distinctStitchers.length > 1) {
-          const allocs = distinctStitchers
-            .map((s) => ({ stitcher_id: s.worker_id, qty: Math.floor(Number(stitcherSplits[s.worker_id] || 0)) }))
-            .filter((a) => a.qty > 0);
-          const allocSum = allocs.reduce((s, a) => s + a.qty, 0);
-          if (allocSum === alterationQty) {
-            body.stitcher_allocations = allocs;
+        if (stitcherAllocationTarget > 0 && distinctStitchers.length > 1) {
+          if (hasAnyCustomSplit) {
+            if (!stitcherAllocValidation.valid) {
+              notify('error', stitcherAllocValidation.error ?? 'Stitcher allocations must match the target quantity.');
+              return;
+            }
+            body.stitcher_allocations = enteredStitcherAllocs.filter((a) => a.qty > 0);
           } else if (selectedStitcherId) {
             body.original_stitcher_id = selectedStitcherId;
-          } else {
-            notify('error', 'Select an Original Stitcher or enter Stitcher breakdown matching Alteration Qty.');
+          } else if (alterationQty > 0) {
+            notify('error', 'Pick an Original Stitcher or enter Stitcher splits matching Alteration Qty.');
             return;
           }
-        } else if (alterationQty > 0 && selectedStitcherId) {
+        } else if (stitcherAllocationTarget > 0 && selectedStitcherId) {
           body.original_stitcher_id = selectedStitcherId;
         }
 
@@ -436,8 +502,10 @@ export function ProductionView() {
 
       setWorkflowWarnings([]);
       setOverrideReason('');
-      submitKeyRef.current = makeIdempKey();
-      await load();
+      setStitcherSplits({});
+      submitKeyRef.current = createIdempotencyKey('prod');
+      await load({ fresh: true });
+      setStitcherRefreshTick((t) => t + 1);
     } catch (err) {
       if (err instanceof ApiError && err.status === 409 && err.code === 'WORKFLOW_WARNING_OVERRIDE_REQUIRED') {
         const details = err.details as { warnings?: WorkflowWarning[]; can_override?: boolean } | undefined;
@@ -463,12 +531,14 @@ export function ProductionView() {
     try {
       await apiRequest(`/production-entries/${reverseTarget.assignment.assignment_id}/reverse`, {
         method: 'POST',
+        headers: { 'Idempotency-Key': createIdempotencyKey('rev') },
         body: { reason: reverseReason.trim() },
       });
       notify('success', `Reversed ${stageLabel(reverseTarget.assignment.stage)} entry on ${reverseTarget.lotNumber}.`);
       setReverseTarget(null);
       setReverseReason('');
-      await load();
+      await load({ fresh: true });
+      setStitcherRefreshTick((t) => t + 1);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Could not reverse entry');
     } finally {
@@ -516,18 +586,48 @@ export function ProductionView() {
             Cutting → Printing → Stitching → Packing (with 3-Way Inspection Split). Eligible worker roles and workflow warnings enforced server-side.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => setActiveView('masters')}
-          className="h-9 px-3 text-xs bg-[#1b2029] hover:bg-[#222834] border border-[#262d38] rounded flex items-center gap-1.5"
-        >
-          <Layers className="w-3.5 h-3.5 text-[#93c5fd]" />
-          <span>Workers & Cutters Master</span>
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void handleManualRefresh()}
+            disabled={refreshing}
+            className="h-9 px-3 text-xs bg-[#1b2029] hover:bg-[#222834] border border-[#262d38] rounded flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 text-[#9aa5b4] ${refreshing ? 'animate-spin' : ''}`} />
+            <span>Refresh</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveView('masters')}
+            className="h-9 px-3 text-xs bg-[#1b2029] hover:bg-[#222834] border border-[#262d38] rounded flex items-center gap-1.5 whitespace-nowrap"
+          >
+            <Layers className="w-3.5 h-3.5 text-[#93c5fd]" />
+            <span>Workers & Cutters</span>
+          </button>
+        </div>
       </div>
 
       {/* Stage Execution Form */}
       <form onSubmit={(e) => void submitWork(e)} className="p-4 bg-[#151921] border border-[#262d38] rounded-md space-y-4">
+        {selectedLot && isLotLocked && (
+          <div className="flex flex-wrap items-center justify-between gap-2 p-3 bg-[#1b2029] border border-[#3b4656] rounded text-xs">
+            <div className="flex items-center gap-2 text-[#e6edf3]">
+              <Lock className="w-4 h-4 text-[#93c5fd] shrink-0" />
+              <span>
+                Lot <span className="font-mono font-semibold">{selectedLot.lot_number}</span> is{' '}
+                <span className="font-mono text-emerald-300">{selectedLot.status}</span> and locked for new stage entries or reversals.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setHistorySearch(selectedLot.lot_number)}
+              className="text-[11px] text-[#93c5fd] hover:underline whitespace-nowrap"
+            >
+              Filter history to {selectedLot.lot_number}
+            </button>
+          </div>
+        )}
+
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           <div>
             <label className={labelCls}>Production Lot *</label>
@@ -545,14 +645,12 @@ export function ProductionView() {
               recentKey="prod_lots"
               clearable={false}
               placeholder="Select Lot..."
-              options={lots
-                .filter((l) => l.status !== 'CLOSED')
-                .map((l) => ({
-                  value: l.lot_id,
-                  label: l.product_name,
-                  code: l.lot_number,
-                  meta: l.status.replace('_', ' '),
-                }))}
+              options={lots.map((l) => ({
+                value: l.lot_id,
+                label: l.product_name,
+                code: l.lot_number,
+                meta: isLotLockedStatus(l.status) ? `${l.status} · Locked` : l.status.replace('_', ' '),
+              }))}
             />
           </div>
 
@@ -606,20 +704,12 @@ export function ProductionView() {
             {openSizeSuggestion.sizeCode !== 'ALL' && sizeCode !== openSizeSuggestion.sizeCode && (
               <button
                 type="button"
-                onClick={() => {
-                  setSizeCode(openSizeSuggestion.sizeCode);
-                  const rem = openSizeSuggestion.remainingBySize[openSizeSuggestion.sizeCode];
-                  if (rem > 0) {
-                    if (stage === 'PACKING') {
-                      setAssignedQty(rem);
-                      setAcceptedQty(rem);
-                      setAlterationQty(0);
-                      setDefectiveQty(0);
-                    } else {
-                      setEligibleQty(rem);
-                    }
-                  }
-                }}
+                onClick={() =>
+                  selectSizeWithRemaining(
+                    openSizeSuggestion.sizeCode,
+                    openSizeSuggestion.remainingBySize[openSizeSuggestion.sizeCode] ?? 0
+                  )
+                }
                 className="mt-1 text-[10px] text-[#93c5fd] hover:underline"
               >
                 Use {openSizeSuggestion.sizeCode} ({openSizeSuggestion.hint})
@@ -683,6 +773,38 @@ export function ProductionView() {
                 }}
               />
             </div>
+
+            {perSizeStageProgress.rows.length > 0 && (
+              <div className="pt-2 border-t border-[#1f2631] flex flex-wrap items-center gap-1.5">
+                <span className="text-[10px] text-[#9aa5b4] mr-1">Per Size ({stageLabel(stage)}):</span>
+                {perSizeStageProgress.rows.map((r) => {
+                  const selected = sizeCode === r.size;
+                  const done = r.remaining === 0;
+                  return (
+                    <button
+                      key={r.size}
+                      type="button"
+                      onClick={() => selectSizeWithRemaining(r.size, r.remaining)}
+                      className={`px-2 py-1 rounded border font-mono text-[10px] tabular-nums whitespace-nowrap transition-colors ${
+                        selected
+                          ? 'bg-[#1b2029] border-[#3b82f6] text-[#e6edf3]'
+                          : done
+                          ? 'bg-[#12161d] border-[#1f2631] text-emerald-300/80 hover:border-[#3b4656]'
+                          : 'bg-[#12161d] border-[#262d38] text-[#c9d1d9] hover:border-[#3b4656]'
+                      }`}
+                    >
+                      {r.size}: {formatNumber(r.logged)}/{formatNumber(r.planned)}
+                      {r.remaining > 0 ? ` (${formatNumber(r.remaining)} left)` : ' ✓'}
+                    </button>
+                  );
+                })}
+                {perSizeStageProgress.lotWideLogged > 0 && (
+                  <span className="text-[10px] font-mono text-[#9aa5b4] ml-1">
+                    · +{formatNumber(perSizeStageProgress.lotWideLogged)} logged as ALL
+                  </span>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -707,10 +829,10 @@ export function ProductionView() {
             <div className="sm:col-span-2 flex justify-end">
               <button
                 type="submit"
-                disabled={submitting || !lotId || !workerId || exceedsStageCapacity}
-                className="h-9 px-5 text-xs font-medium text-white bg-[#2563eb] hover:bg-[#1d4ed8] disabled:opacity-50 rounded"
+                disabled={submitting || isLotLocked || !lotId || !workerId || exceedsStageCapacity}
+                className="h-9 px-5 text-xs font-medium text-white bg-[#2563eb] hover:bg-[#1d4ed8] disabled:opacity-50 rounded whitespace-nowrap"
               >
-                {submitting ? 'Recording...' : `Record ${stageLabel(stage)} Output`}
+                {submitting ? 'Recording...' : isLotLocked ? 'Lot Locked' : `Record ${stageLabel(stage)} Output`}
               </button>
             </div>
           </div>
@@ -787,60 +909,16 @@ export function ProductionView() {
             </div>
 
             {alterationQty > 0 && (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-[#262d38]">
-                <div>
-                  <label className={labelCls}>Alteration Reason</label>
-                  <select className={fieldCls} value={alterationReason} onChange={(e) => setAlterationReason(e.target.value)}>
-                    <option value="">Default (Flagged at Packing 3-way split)</option>
-                    {altReasons.map((r) => (
-                      <option key={r.reason_id} value={r.name}>
-                        {r.code} — {r.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                {distinctStitchers.length > 1 ? (
-                  <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <label className="text-[11px] text-[#9aa5b4]">
-                        Multiple Stitchers Worked on Lot — Split {alterationQty} Alteration pcs
-                      </label>
-                      <button
-                        type="button"
-                        onClick={applyProportionalSplits}
-                        className="text-[10px] text-[#93c5fd] hover:underline"
-                      >
-                        Split Proportionally
-                      </button>
-                    </div>
-                    <div className="grid grid-cols-2 gap-2">
-                      {distinctStitchers.map((s) => (
-                        <div key={s.worker_id} className="flex items-center gap-2 bg-[#151921] px-2 py-1 rounded border border-[#262d38]">
-                          <span className="text-[11px] truncate flex-1">{s.worker_name}</span>
-                          <input
-                            type="number"
-                            min={0}
-                            className="w-16 h-7 px-1.5 bg-[#0e1116] border border-[#262d38] rounded text-xs font-mono"
-                            value={stitcherSplits[s.worker_id] ?? 0}
-                            onChange={(e) =>
-                              setStitcherSplits((p) => ({ ...p, [s.worker_id]: Math.floor(Number(e.target.value) || 0) }))
-                            }
-                          />
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                ) : (
-                  <div>
-                    <label className={labelCls}>Linked Original Stitcher</label>
-                    <input
-                      readOnly
-                      className={`${fieldCls} text-[#9aa5b4]`}
-                      value={distinctStitchers[0]?.worker_name ?? 'No Stitcher recorded on lot yet'}
-                    />
-                  </div>
-                )}
+              <div className="pt-2 border-t border-[#262d38]">
+                <label className={labelCls}>Alteration Reason</label>
+                <select className={fieldCls} value={alterationReason} onChange={(e) => setAlterationReason(e.target.value)}>
+                  <option value="">Default (Flagged at Packing 3-way split)</option>
+                  {altReasons.map((r) => (
+                    <option key={r.reason_id} value={r.name}>
+                      {r.code} — {r.name}
+                    </option>
+                  ))}
+                </select>
               </div>
             )}
 
@@ -879,13 +957,114 @@ export function ProductionView() {
               </div>
             )}
 
+            {stitcherAllocationTarget > 0 && (
+              <div className="pt-2 border-t border-[#262d38] space-y-2">
+                {distinctStitchers.length > 1 ? (
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="text-[11px] text-[#9aa5b4]">
+                        Stitcher Attribution —{' '}
+                        {alterationQty > 0 ? `${alterationQty} Alteration pcs` : `${defectiveQty} Defective pcs`}
+                        {' · '}
+                        <span
+                          className={`font-mono ${
+                            !hasAnyCustomSplit
+                              ? 'text-[#9aa5b4]'
+                              : stitcherAllocValidation.valid
+                              ? 'text-emerald-300'
+                              : 'text-amber-300'
+                          }`}
+                        >
+                          {hasAnyCustomSplit
+                            ? `Split: ${stitcherAllocValidation.total} / ${stitcherAllocationTarget} pcs`
+                            : 'Choose one stitcher or enter splits'}
+                        </span>
+                      </label>
+                      <div className="flex items-center gap-2">
+                        {hasAnyCustomSplit && (
+                          <button
+                            type="button"
+                            onClick={() => setStitcherSplits({})}
+                            className="text-[10px] text-[#9aa5b4] hover:text-[#e6edf3] hover:underline"
+                          >
+                            Clear Splits
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={applyProportionalSplits}
+                          className="text-[10px] text-[#93c5fd] hover:underline whitespace-nowrap"
+                        >
+                          Split Proportionally
+                        </button>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                      {distinctStitchers.map((s) => (
+                        <div key={s.worker_id} className="flex items-center gap-2 bg-[#151921] px-2.5 py-1.5 rounded border border-[#262d38]">
+                          <input
+                            type="radio"
+                            name="single_orig_stitcher"
+                            aria-label={`Assign all to ${s.worker_name}`}
+                            checked={!hasAnyCustomSplit && selectedStitcherId === s.worker_id}
+                            onChange={() => {
+                              setStitcherSplits({});
+                              setSelectedStitcherId(s.worker_id);
+                            }}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="text-[11px] truncate text-[#e6edf3]">{s.worker_name}</div>
+                            <div className="text-[10px] font-mono text-[#9aa5b4]">{formatNumber(s.qty)} stitched</div>
+                          </div>
+                          <input
+                            type="number"
+                            min={0}
+                            aria-label={`Custom split for ${s.worker_name}`}
+                            className="w-16 h-7 px-1.5 bg-[#0e1116] border border-[#262d38] rounded text-xs font-mono text-right"
+                            value={stitcherSplits[s.worker_id] ?? 0}
+                            onChange={(e) =>
+                              setStitcherSplits((p) => ({ ...p, [s.worker_id]: Math.max(0, Math.floor(Number(e.target.value) || 0)) }))
+                            }
+                          />
+                        </div>
+                      ))}
+                    </div>
+                    {hasAnyCustomSplit && !stitcherAllocValidation.valid && (
+                      <p className="text-[11px] text-amber-300 font-mono">{stitcherAllocValidation.error}</p>
+                    )}
+                  </>
+                ) : (
+                  <div>
+                    <label className={labelCls}>Linked Original Stitcher</label>
+                    <input
+                      readOnly
+                      className={`${fieldCls} text-[#9aa5b4]`}
+                      value={
+                        distinctStitchers[0]
+                          ? `${distinctStitchers[0].worker_name} (${formatNumber(distinctStitchers[0].qty)} stitched on lot)`
+                          : 'No Stitcher recorded on lot yet'
+                      }
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="flex justify-end pt-1">
               <button
                 type="submit"
-                disabled={submitting || !splitValidation.valid || !lotId || !workerId || exceedsStageCapacity}
-                className="h-9 px-5 text-xs font-medium text-white bg-[#2563eb] hover:bg-[#1d4ed8] disabled:opacity-50 rounded"
+                disabled={
+                  submitting ||
+                  isLotLocked ||
+                  !splitValidation.valid ||
+                  !lotId ||
+                  !workerId ||
+                  exceedsStageCapacity ||
+                  (hasAnyCustomSplit && !stitcherAllocValidation.valid)
+                }
+                className="h-9 px-5 text-xs font-medium text-white bg-[#2563eb] hover:bg-[#1d4ed8] disabled:opacity-50 rounded whitespace-nowrap"
               >
-                {submitting ? 'Submitting...' : 'Submit Packing 3-Way Inspection'}
+                {submitting ? 'Submitting...' : isLotLocked ? 'Lot Locked' : 'Submit Packing 3-Way Inspection'}
               </button>
             </div>
           </div>
@@ -977,6 +1156,11 @@ export function ProductionView() {
               <div>
                 <div className="text-[10px] text-[#9aa5b4]">Release Condition</div>
                 <div className="text-[#c9d1d9]">{preview.release_condition || 'Immediate Payable'}</div>
+                {stage === 'PACKING' && defectiveQty > 0 && defectPenaltyPreview.estimatedAmount > 0 && (
+                  <div className="text-[10px] font-mono text-red-300 mt-0.5">
+                    Est. Defect Penalty: −{formatCurrency(defectPenaltyPreview.estimatedAmount)}
+                  </div>
+                )}
               </div>
             </div>
           ) : (
@@ -1087,18 +1271,20 @@ export function ProductionView() {
                     )}
                   </td>
                   <td className="px-4 py-2.5 text-right">
-                    {!isReversed && canReverseEntries ? (
+                    {!isReversed && canReverseEntries && !isLotLockedStatus(l.status) ? (
                       <button
                         type="button"
                         onClick={() => {
                           setReverseTarget({ lotNumber: l.lot_number, assignment: a });
                           setReverseReason('');
                         }}
-                        className="px-2.5 py-1 text-[11px] bg-[#1b2029] hover:bg-red-500/15 border border-[#262d38] hover:border-red-500/40 text-red-200 rounded inline-flex items-center gap-1"
+                        className="px-2.5 py-1 text-[11px] bg-[#1b2029] hover:bg-red-500/15 border border-[#262d38] hover:border-red-500/40 text-red-200 rounded inline-flex items-center gap-1 whitespace-nowrap"
                       >
                         <RotateCcw className="w-3 h-3" />
                         <span>Reverse</span>
                       </button>
+                    ) : isLotLockedStatus(l.status) && !isReversed ? (
+                      <span className="text-[10px] font-mono text-[#6b7685]">Locked</span>
                     ) : (
                       <span className="text-[#6b7685]">—</span>
                     )}

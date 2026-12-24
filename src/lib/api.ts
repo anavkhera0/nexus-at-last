@@ -16,6 +16,13 @@ export function getSessionToken(): string | null {
   return inMemorySessionToken;
 }
 
+export function createIdempotencyKey(prefix = 'idp'): string {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export function setActiveCacheCompany(companyId: string | null): void {
   apiCache.setActiveCompany(companyId);
 }

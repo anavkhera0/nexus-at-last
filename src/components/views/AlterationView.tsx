@@ -1,7 +1,8 @@
-import React, { useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react';
-import { Search } from 'lucide-react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { RefreshCw, Search } from 'lucide-react';
 import { useNexusStore } from '../../hooks/useNexusStore';
-import { apiRequest, getCachedApi } from '../../lib/api';
+import { apiRequest, createIdempotencyKey, getCachedApi } from '../../lib/api';
+import { computeMaxFlaggableAlteration } from '../../lib/smartErp';
 import { formatCurrency, formatDate, formatNumber, stageLabel } from '../../lib/validation';
 import type { ReasonMaster } from '../../types';
 import { CalcNumberInput } from '../ui/CalcNumberInput';
@@ -100,14 +101,23 @@ export function AlterationView() {
   const [returnQty, setReturnQty] = useState(1);
   const [reconcilePackerBalance, setReconcilePackerBalance] = useState(true);
 
-  const load = useCallback(async () => {
+  const [creatingAlt, setCreatingAlt] = useState(false);
+  const [assigningId, setAssigningId] = useState<string | null>(null);
+  const [returningAlt, setReturningAlt] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+
+  const createAltKeyRef = useRef<string>(createIdempotencyKey('alt'));
+  const returnAltKeyRef = useRef<string>(createIdempotencyKey('altret'));
+
+  const load = useCallback(async (opts?: { fresh?: boolean }) => {
+    const reqOpts = opts?.fresh ? { fresh: true } : undefined;
     try {
       const [aRes, dRes, wRes, bRes, rRes] = await Promise.all([
-        apiRequest<{ alterations: Alteration[] }>('/alterations'),
-        apiRequest<{ defects: DefectRow[] }>('/defects'),
-        apiRequest<{ workers: WorkerRow[] }>('/workers'),
-        apiRequest<{ balances: BalanceRow[] }>('/packer-balances'),
-        apiRequest<{ reasons: ReasonMaster[] }>('/reasons'),
+        apiRequest<{ alterations: Alteration[] }>('/alterations', reqOpts),
+        apiRequest<{ defects: DefectRow[] }>('/defects', reqOpts),
+        apiRequest<{ workers: WorkerRow[] }>('/workers', reqOpts),
+        apiRequest<{ balances: BalanceRow[] }>('/packer-balances', reqOpts),
+        apiRequest<{ reasons: ReasonMaster[] }>('/reasons', reqOpts),
       ]);
       setAlterations(aRes.alterations);
       setDefects(dRes.defects);
@@ -115,15 +125,25 @@ export function AlterationView() {
       setReasons(rRes.reasons.filter((r) => r.active === 1 && r.reason_type === 'ALTERATION'));
       const open = bRes.balances.filter((b) => b.outstanding_qty > 0);
       setBalances(open);
-      setForm((p) =>
-        p.source_balance_id || open.length === 0
-          ? p
-          : { ...p, source_balance_id: open[0].balance_id, qty: open[0].outstanding_qty }
-      );
+      setForm((p) => {
+        if (p.source_balance_id && open.some((b) => b.balance_id === p.source_balance_id)) return p;
+        if (open.length === 0) return { ...p, source_balance_id: '' };
+        return { ...p, source_balance_id: open[0].balance_id, qty: open[0].outstanding_qty };
+      });
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to load alteration queue');
     }
   }, [notify]);
+
+  const handleManualRefresh = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await load({ fresh: true });
+    } finally {
+      setRefreshing(false);
+    }
+  };
 
   useEffect(() => {
     if (!session?.active_company) return;
@@ -173,23 +193,67 @@ export function AlterationView() {
     });
   }, [defects, deferredSearch, statusFilter]);
 
+  useEffect(() => {
+    createAltKeyRef.current = createIdempotencyKey('alt');
+  }, [form.source_balance_id, form.qty, form.reason]);
+
+  const selectedBalance = useMemo(
+    () => balances.find((b) => b.balance_id === form.source_balance_id) ?? null,
+    [balances, form.source_balance_id]
+  );
+
+  const selectedBalanceCap = useMemo(() => {
+    if (!selectedBalance) return { alreadyFlagged: 0, maxAllowable: 0 };
+    const linked = alterations.filter((a) => a.source_balance_id === selectedBalance.balance_id);
+    return computeMaxFlaggableAlteration(selectedBalance.outstanding_qty, linked);
+  }, [selectedBalance, alterations]);
+
+  const createQtyInvalid =
+    Boolean(selectedBalance) &&
+    (selectedBalanceCap.maxAllowable === 0 ||
+      !Number.isInteger(form.qty) ||
+      form.qty < 1 ||
+      form.qty > selectedBalanceCap.maxAllowable);
+
   const createAlt = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (creatingAlt) return;
+    if (!selectedBalance) {
+      notify('error', 'Select an open Packer piece balance.');
+      return;
+    }
+    if (selectedBalanceCap.maxAllowable <= 0) {
+      notify('error', 'All open pieces on this balance are already flagged for alteration.');
+      return;
+    }
+    if (createQtyInvalid) {
+      notify('error', `Enter a whole quantity between 1 and ${selectedBalanceCap.maxAllowable} pcs.`);
+      return;
+    }
     if (!form.reason.trim()) {
       notify('error', 'Enter an alteration reason.');
       return;
     }
+    setCreatingAlt(true);
     try {
-      await apiRequest('/alterations', { method: 'POST', body: { ...form, qty: Number(form.qty) } });
+      await apiRequest('/alterations', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': createAltKeyRef.current },
+        body: { ...form, qty: Number(form.qty) },
+      });
+      createAltKeyRef.current = createIdempotencyKey('alt');
       notify('success', 'Alteration created. Packer physical balance remains intact.');
       setForm((p) => ({ ...p, reason: '' }));
-      await load();
+      await load({ fresh: true });
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to flag alteration');
+    } finally {
+      setCreatingAlt(false);
     }
   };
 
   const assign = async (alteration: Alteration) => {
+    if (assigningId) return;
     const fallbackId =
       alteration.original_stitcher_id && stitchers.some((s) => s.worker_id === alteration.original_stitcher_id)
         ? alteration.original_stitcher_id
@@ -199,12 +263,18 @@ export function AlterationView() {
       notify('error', 'Select a Stitching worker before assigning.');
       return;
     }
+    setAssigningId(alteration.alteration_id);
     try {
-      await apiRequest(`/alterations/${alteration.alteration_id}/assign`, { method: 'POST', body: { alteration_worker_id: wid } });
+      await apiRequest(`/alterations/${alteration.alteration_id}/assign`, {
+        method: 'POST',
+        body: { alteration_worker_id: wid },
+      });
       notify('success', 'Assigned eligible Stitching worker to alteration.');
-      await load();
+      await load({ fresh: true });
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Assignment rejected');
+    } finally {
+      setAssigningId(null);
     }
   };
 
@@ -213,29 +283,58 @@ export function AlterationView() {
     setReturnTarget(a);
     setReturnQty(rem);
     setReconcilePackerBalance(Boolean(a.source_balance_id));
+    returnAltKeyRef.current = createIdempotencyKey('altret');
   };
 
+  const returnRemainingMax = returnTarget
+    ? returnTarget.remaining_qty ?? Math.max(0, returnTarget.qty - (returnTarget.returned_qty ?? 0))
+    : 0;
+  const returnQtyInvalid =
+    Boolean(returnTarget) && (!Number.isInteger(returnQty) || returnQty < 1 || returnQty > returnRemainingMax);
+  const estimatedReworkPay = useMemo(() => {
+    if (!returnTarget || returnQty <= 0) return 0;
+    const rate = Number(returnTarget.alteration_rate_snapshot || 0);
+    if (rate <= 0) return 0;
+    const basis = returnTarget.alteration_rate_basis_snapshot || 'PER_DOZEN';
+    if (basis === 'PER_PIECE') return rate * returnQty;
+    if (basis === 'PER_LOT') return rate;
+    return (rate / 12) * returnQty;
+  }, [returnTarget, returnQty]);
+
   const submitReturn = async () => {
-    if (!returnTarget) return;
+    if (!returnTarget || returningAlt) return;
+    if (returnTarget.status === 'PENDING' || !returnTarget.alteration_worker_name) {
+      notify('error', 'Assign an eligible Stitching worker before returning pieces.');
+      return;
+    }
+    if (returnQtyInvalid) {
+      notify('error', `Enter a return quantity between 1 and ${returnRemainingMax} pcs.`);
+      return;
+    }
+    setReturningAlt(true);
     try {
       const res = await apiRequest<{ status: string; returned_qty: number; remaining_qty: number }>(
         `/alterations/${returnTarget.alteration_id}/return`,
         {
           method: 'POST',
+          headers: { 'Idempotency-Key': returnAltKeyRef.current },
           body: {
             return_qty: returnQty,
             reconcile_packer_balance: Boolean(returnTarget.source_balance_id && reconcilePackerBalance),
           },
         }
       );
+      returnAltKeyRef.current = createIdempotencyKey('altret');
       notify(
         'success',
         `Returned ${returnQty} pcs to Packing (${res.status.replace('_', ' ')} · ${res.remaining_qty} remaining).`
       );
       setReturnTarget(null);
-      await load();
+      await load({ fresh: true });
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Return failed');
+    } finally {
+      setReturningAlt(false);
     }
   };
 
@@ -252,27 +351,38 @@ export function AlterationView() {
             Alterations execute strictly through Stitching-eligible workers with partial returns. Defective pieces never create Packer piece balances.
           </p>
         </div>
-        <div className="flex bg-[#151921] border border-[#262d38] rounded p-0.5 text-xs">
+        <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => {
-              setTab('alterations');
-              setStatusFilter('ALL');
-            }}
-            className={`px-3 py-1.5 rounded ${tab === 'alterations' ? 'bg-[#262d38] text-white font-medium' : 'text-[#9aa5b4]'}`}
+            onClick={() => void handleManualRefresh()}
+            disabled={refreshing}
+            className="h-9 px-3 text-xs bg-[#1b2029] hover:bg-[#222834] border border-[#262d38] rounded flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
           >
-            Alteration Queue ({alterations.length})
+            <RefreshCw className={`w-3.5 h-3.5 text-[#9aa5b4] ${refreshing ? 'animate-spin' : ''}`} />
+            <span>Refresh</span>
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              setTab('defects');
-              setStatusFilter('ALL');
-            }}
-            className={`px-3 py-1.5 rounded ${tab === 'defects' ? 'bg-[#262d38] text-white font-medium' : 'text-[#9aa5b4]'}`}
-          >
-            Defect Register ({defects.length})
-          </button>
+          <div className="flex bg-[#151921] border border-[#262d38] rounded p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => {
+                setTab('alterations');
+                setStatusFilter('ALL');
+              }}
+              className={`px-3 py-1.5 rounded whitespace-nowrap ${tab === 'alterations' ? 'bg-[#262d38] text-white font-medium' : 'text-[#9aa5b4]'}`}
+            >
+              Alteration Queue ({alterations.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTab('defects');
+                setStatusFilter('ALL');
+              }}
+              className={`px-3 py-1.5 rounded whitespace-nowrap ${tab === 'defects' ? 'bg-[#262d38] text-white font-medium' : 'text-[#9aa5b4]'}`}
+            >
+              Defect Register ({defects.length})
+            </button>
+          </div>
         </div>
       </div>
 
@@ -321,28 +431,66 @@ export function AlterationView() {
                 value={form.source_balance_id}
                 onChange={(val) => {
                   const chosen = balances.find((b) => b.balance_id === val);
-                  setForm({ ...form, source_balance_id: val, qty: chosen ? chosen.outstanding_qty : form.qty });
+                  const cap = chosen
+                    ? computeMaxFlaggableAlteration(
+                        chosen.outstanding_qty,
+                        alterations.filter((a) => a.source_balance_id === chosen.balance_id)
+                      ).maxAllowable
+                    : form.qty;
+                  setForm({ ...form, source_balance_id: val, qty: cap > 0 ? cap : 1 });
                 }}
                 clearable={false}
                 hintText={(() => {
-                  const chosen = balances.find((b) => b.balance_id === form.source_balance_id);
-                  if (!chosen) return null;
-                  return chosen.original_stitcher_name
-                    ? `Linked stitcher: ${chosen.original_stitcher_name} · Max ${chosen.outstanding_qty} pcs`
-                    : `Open balance: ${chosen.outstanding_qty} pcs`;
+                  if (!selectedBalance) return null;
+                  const base = selectedBalance.original_stitcher_name
+                    ? `Stitcher: ${selectedBalance.original_stitcher_name}`
+                    : `Open: ${selectedBalance.outstanding_qty} pcs`;
+                  return `${base} · ${selectedBalanceCap.maxAllowable} flaggable${
+                    selectedBalanceCap.alreadyFlagged > 0 ? ` (${selectedBalanceCap.alreadyFlagged} already flagged)` : ''
+                  }`;
                 })()}
                 placeholder="Select Packer Balance..."
-                options={balances.map((b) => ({
-                  value: b.balance_id,
-                  label: `${b.packer_name} (${b.size_code})`,
-                  code: b.lot_number,
-                  meta: `${b.outstanding_qty} pcs open`,
-                }))}
+                options={balances.map((b) => {
+                  const cap = computeMaxFlaggableAlteration(
+                    b.outstanding_qty,
+                    alterations.filter((a) => a.source_balance_id === b.balance_id)
+                  );
+                  return {
+                    value: b.balance_id,
+                    label: `${b.packer_name} (${b.size_code})`,
+                    code: b.lot_number,
+                    meta: `${cap.maxAllowable}/${b.outstanding_qty} pcs flaggable`,
+                  };
+                })}
               />
             </div>
             <div>
-              <label className={labelCls}>Quantity</label>
-              <CalcNumberInput integerOnly min={1} value={form.qty} onChange={(v) => setForm({ ...form, qty: v })} />
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-[11px] text-[#9aa5b4]">Quantity</label>
+                {selectedBalanceCap.maxAllowable > 0 && form.qty !== selectedBalanceCap.maxAllowable && (
+                  <button
+                    type="button"
+                    onClick={() => setForm((p) => ({ ...p, qty: selectedBalanceCap.maxAllowable }))}
+                    className="text-[10px] font-mono text-[#93c5fd] hover:underline"
+                  >
+                    Fill Max ({selectedBalanceCap.maxAllowable})
+                  </button>
+                )}
+              </div>
+              <CalcNumberInput
+                integerOnly
+                min={1}
+                max={Math.max(1, selectedBalanceCap.maxAllowable)}
+                value={form.qty}
+                onChange={(v) => setForm({ ...form, qty: v })}
+              />
+              {selectedBalance && createQtyInvalid && (
+                <p className="mt-1 text-[10px] font-mono text-amber-300">
+                  {selectedBalanceCap.maxAllowable === 0
+                    ? 'All open pieces already flagged'
+                    : `Max flaggable: ${selectedBalanceCap.maxAllowable} pcs`}
+                </p>
+              )}
             </div>
             <div>
               <label className={labelCls}>Alteration Reason *</label>
@@ -361,10 +509,10 @@ export function AlterationView() {
             </div>
             <button
               type="submit"
-              disabled={!balances.length}
-              className="h-9 px-4 text-xs font-medium text-white bg-[#2563eb] hover:bg-[#1d4ed8] disabled:opacity-50 rounded"
+              disabled={creatingAlt || !balances.length || createQtyInvalid || !form.reason.trim()}
+              className="h-9 px-4 text-xs font-medium text-white bg-[#2563eb] hover:bg-[#1d4ed8] disabled:opacity-50 rounded whitespace-nowrap"
             >
-              Flag For Alteration
+              {creatingAlt ? 'Flagging...' : 'Flag For Alteration'}
             </button>
           </form>
 
@@ -455,11 +603,11 @@ export function AlterationView() {
                         {a.status === 'PENDING' && (
                           <button
                             type="button"
-                            disabled={!chosenStitcher}
+                            disabled={!chosenStitcher || assigningId === a.alteration_id}
                             onClick={() => void assign(a)}
                             className="px-3 py-1.5 text-[11px] font-medium text-white bg-[#2563eb] hover:bg-[#1d4ed8] disabled:opacity-50 rounded whitespace-nowrap"
                           >
-                            Assign Stitcher
+                            {assigningId === a.alteration_id ? 'Assigning...' : 'Assign Stitcher'}
                           </button>
                         )}
                         {(a.status === 'IN_STITCHING' || a.status === 'PARTIALLY_RETURNED') && (
@@ -592,16 +740,26 @@ export function AlterationView() {
             </p>
             <div>
               <label className={labelCls}>
-                Return Quantity (1 to{' '}
-                {returnTarget.remaining_qty ?? Math.max(0, returnTarget.qty - (returnTarget.returned_qty ?? 0))})
+                Return Quantity (1 to {returnRemainingMax})
               </label>
               <CalcNumberInput
                 integerOnly
                 min={1}
-                max={returnTarget.remaining_qty ?? Math.max(0, returnTarget.qty - (returnTarget.returned_qty ?? 0))}
+                max={returnRemainingMax}
                 value={returnQty}
                 onChange={setReturnQty}
               />
+              {returnQtyInvalid && (
+                <p className="mt-1 text-[10px] font-mono text-amber-300">
+                  Enter between 1 and {returnRemainingMax} pcs
+                </p>
+              )}
+            </div>
+            <div className="p-2.5 bg-[#0e1116] border border-[#262d38] rounded flex items-center justify-between text-[11px]">
+              <span className="text-[#9aa5b4]">Estimated Rework Earnings ({returnTarget.alteration_worker_name})</span>
+              <span className="font-mono tabular-nums text-emerald-300 font-semibold">
+                {formatCurrency(estimatedReworkPay)}
+              </span>
             </div>
             {returnTarget.source_balance_id && (
               <label className="flex items-start gap-2 p-2.5 bg-[#0e1116] border border-[#262d38] rounded cursor-pointer">
@@ -612,7 +770,7 @@ export function AlterationView() {
                   className="mt-0.5"
                 />
                 <span className="text-[11px] text-[#c9d1d9]">
-                  Also reconcile linked Packer piece balance for {returnQty} corrected pc(s)
+                  Also reduce the linked Packer piece balance by {returnQty} corrected pc(s) immediately (uncheck if pieces stay with the packer for later FIFO reconciliation).
                 </span>
               </label>
             )}
@@ -626,10 +784,11 @@ export function AlterationView() {
               </button>
               <button
                 type="button"
+                disabled={returningAlt || returnQtyInvalid}
                 onClick={() => void submitReturn()}
-                className="px-4 py-2 font-medium text-white bg-emerald-600 hover:bg-emerald-500 rounded"
+                className="px-4 py-2 font-medium text-white bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 rounded whitespace-nowrap"
               >
-                Confirm Return ({returnQty} pcs)
+                {returningAlt ? 'Returning...' : `Confirm Return (${returnQty} pcs)`}
               </button>
             </div>
           </div>

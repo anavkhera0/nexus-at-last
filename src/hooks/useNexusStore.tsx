@@ -1,7 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { apiRequest, invalidateApiCache, prefetchWorkspaceData, setActiveCacheCompany, setSessionToken } from '../lib/api';
 import { auth, logOut, onIdTokenChanged, signInWithGoogle, type User } from '../lib/firebase';
-import type { AppNavView, AuthorizedCompany, NexusSessionContext } from '../types';
+import type { AppNavView, AuthorizedCompany, NexusSessionContext, ProductionStage } from '../types';
 
 export interface NavigationTarget {
   view: AppNavView;
@@ -10,6 +10,7 @@ export interface NavigationTarget {
   workerId?: string;
   workerName?: string;
   balanceId?: string;
+  stage?: ProductionStage;
   subTab?: string;
   search?: string;
   openSnapshot?: boolean;

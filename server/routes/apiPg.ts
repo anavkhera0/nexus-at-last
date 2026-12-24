@@ -2346,6 +2346,30 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
       if (pendingAlteration > 0) blockers.push(`${pendingAlteration} piece(s) pending alteration through Stitching`);
       const gate = { eligible: blockers.length === 0, blockers };
 
+      const stageProgress: Record<ProductionStage, number> = {
+        CUTTING: 0,
+        PRINTING: 0,
+        STITCHING: 0,
+        PACKING: 0,
+      };
+      for (const e of lotActiveEntries) {
+        const st = e.stage as ProductionStage;
+        if (st in stageProgress) {
+          stageProgress[st] += Number(e.assignedQty || e.acceptedQty || 0);
+        }
+      }
+      const lotTotalEntries = entryRows.filter((e) => e.lotId === l.id).length;
+      const lotTotalLedger = ledgerRows.filter((e) => e.lotId === l.id).length;
+      const lotDefects = defRows.filter((d) => d.lotId === l.id).reduce((a, d) => a + d.qty, 0);
+      const canDelete =
+        lotTotalEntries === 0 &&
+        lotOpenBalances.length === 0 &&
+        lotOpenAlts.length === 0 &&
+        lotTotalLedger === 0 &&
+        lotDefects === 0 &&
+        l.status !== 'COMPLETED' &&
+        l.status !== 'CLOSED';
+
       return {
         lot_id: l.id,
         lot_number: l.lotNumber,
@@ -2378,6 +2402,9 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
           alteration_hold_qty_cap: l.snapshotMeta?.alteration_hold_qty_cap ?? null,
           size_group_name: l.snapshotMeta?.size_group_name,
         },
+        stage_progress: stageProgress,
+        active_entries_count: lotActiveEntries.length,
+        can_delete: canDelete,
         assignments: entryRows
           .filter((e) => e.lotId === l.id)
           .map((e) => ({
@@ -2399,12 +2426,13 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
           })),
         packer_outstanding: packerOutstanding,
         pending_alteration: pendingAlteration,
-        defective_pieces: defRows.filter((d) => d.lotId === l.id).reduce((a, d) => a + d.qty, 0),
+        defective_pieces: lotDefects,
         held_amount: round2(ledgerRows.filter((e) => e.lotId === l.id).reduce((a, e) => a.plus(dec(e.heldAmount)), new Decimal(0))),
         total_labour_cost: round2(ledgerRows.filter((e) => e.lotId === l.id).reduce((a, e) => a.plus(dec(e.netAmount)), new Decimal(0))),
         completion_gate: gate,
         notes: l.notes,
         created_at: l.createdAt.toISOString(),
+        updated_at: l.updatedAt ? l.updatedAt.toISOString() : l.createdAt.toISOString(),
       };
     });
 
@@ -2414,10 +2442,19 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
   router.post('/lots', requireAuth, attachDbUser, requireCompany, requirePerm('manageLots'), asyncRoute(async (req, res) => {
     const cid = req.activeCompanyId!;
     const comp = req.activeCompanyRow!;
+    const idempKey = readIdempotencyKey(req);
+    const idempHit = await lookupIdempotency(cid, 'CREATE_LOT', idempKey);
+    if (idempHit) {
+      return res.status(idempHit.responseStatus).json(idempHit.responseBody);
+    }
+
     const b = req.body || {};
     const productId = String(b.product_id || '');
     const [prod] = await db.select().from(products).where(and(eq(products.companyId, cid), eq(products.id, productId)));
     if (!prod) return res.status(404).json({ error: 'Selected product not found in active company' });
+    if (!prod.active || prod.status !== 'ACTIVE') {
+      return res.status(422).json({ error: `Product "${prod.name}" is ${prod.status}. Only ACTIVE products can be used for new lots.`, code: 'PRODUCT_NOT_ACTIVE' });
+    }
 
     const sizesObj: Record<string, number> = {};
     if (b.sizes && typeof b.sizes === 'object') {
@@ -2429,40 +2466,18 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
     const plannedQty = Object.values(sizesObj).reduce((a, q) => a + q, 0) || Math.floor(Number(b.planned_qty || 0));
     if (plannedQty <= 0) return res.status(400).json({ error: 'Total planned pieces must exceed zero' });
 
-    const lotNumber = String(b.lot_number || `${comp.lotPrefix}-${String(comp.nextLotSeq).padStart(3, '0')}`).trim();
-    const numericMatch = lotNumber.match(/(\d+)$/);
-    const lotNumVal = numericMatch ? Number(numericMatch[1]) : null;
-
-    let cutterOverrideUsed = false;
-    const cutterOverrideReason = String(b.override_reason || '').trim();
+    const customLotRaw = String(b.lot_number || '').trim().toUpperCase();
+    let cutterRow: typeof workers.$inferSelect | null = null;
     if (b.cutter_id) {
-      const [cutter] = await db.select().from(workers).where(and(eq(workers.companyId, cid), eq(workers.id, b.cutter_id)));
-      if (!cutter) return res.status(404).json({ error: 'Selected Cutter not found' });
-      const isOutOfRange =
-        lotNumVal !== null &&
-        cutter.cutterLotRangeStart !== null &&
-        cutter.cutterLotRangeEnd !== null &&
-        (lotNumVal < cutter.cutterLotRangeStart || lotNumVal > cutter.cutterLotRangeEnd);
-
-      if (comp.cutterRangeMode === 'STRICT' && isOutOfRange) {
-        if (!Boolean(b.allow_override)) {
-          return res.status(422).json({
-            error: `Lot #${lotNumVal} is outside ${cutter.name}'s assigned Cutter range (${cutter.cutterLotRangeStart}-${cutter.cutterLotRangeEnd})`,
-            code: 'CUTTER_RANGE_VIOLATION',
-            can_override: hasSupervisorPrivilege(req, 'overrideWorkflowWarnings'),
-          });
-        }
-        if (!hasSupervisorPrivilege(req, 'overrideWorkflowWarnings')) {
-          return res.status(403).json({
-            error: 'Supervisor permission required to override Cutter range',
-            code: 'OVERRIDE_FORBIDDEN',
-          });
-        }
-        if (!cutterOverrideReason) {
-          return res.status(400).json({ error: 'A written override reason is required for Cutter range override' });
-        }
-        cutterOverrideUsed = true;
+      const [found] = await db.select().from(workers).where(and(eq(workers.companyId, cid), eq(workers.id, String(b.cutter_id))));
+      if (!found) return res.status(404).json({ error: 'Selected Cutter not found' });
+      if (!found.active) {
+        return res.status(422).json({ error: `Worker "${found.name}" is inactive and cannot be assigned to a new lot.`, code: 'CUTTER_INACTIVE' });
       }
+      if (found.primaryCategory !== 'CUTTER') {
+        return res.status(422).json({ error: `Worker "${found.name}" is a ${found.primaryCategory}, not a CUTTER.`, code: 'INVALID_CUTTER_ROLE' });
+      }
+      cutterRow = found;
     }
 
     const grp = prod.productGroupId
@@ -2510,8 +2525,86 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
 
     const id = genId('lot');
     const totalDozensDec = new Decimal(plannedQty).div(12);
+    const cutterOverrideReason = String(b.override_reason || '').trim();
 
-    await db.transaction(async (tx) => {
+    const txResult = await db.transaction(async (tx) => {
+      let lotNumber = customLotRaw;
+      if (!lotNumber) {
+        const existingRows = await tx
+          .select({ lotNumber: lots.lotNumber })
+          .from(lots)
+          .where(eq(lots.companyId, cid));
+        const existingSet = new Set(existingRows.map((r) => r.lotNumber.toLowerCase()));
+        // Lock the company row atomically so parallel requests serialize cleanly
+        const [compRow] = await tx
+          .select({ lotPrefix: companies.lotPrefix, nextLotSeq: companies.nextLotSeq })
+          .from(companies)
+          .where(eq(companies.id, cid))
+          .for('update');
+        const prefix = compRow?.lotPrefix || comp.lotPrefix || 'LOT';
+        let seq = Number(compRow?.nextLotSeq ?? comp.nextLotSeq ?? 1);
+        while (existingSet.has(`${prefix}-${String(seq).padStart(3, '0')}`.toLowerCase())) {
+          seq += 1;
+        }
+        lotNumber = `${prefix}-${String(seq).padStart(3, '0')}`;
+        // Save sequence increment only after cutter range checks pass below
+        (tx as unknown as { __nextLotSeq?: number }).__nextLotSeq = seq + 1;
+      }
+
+      const [dup] = await tx
+        .select({ id: lots.id })
+        .from(lots)
+        .where(and(eq(lots.companyId, cid), sql`lower(${lots.lotNumber}) = lower(${lotNumber})`))
+        .limit(1);
+      if (dup) {
+        return {
+          status: 409 as const,
+          body: { error: `Lot number "${lotNumber}" already exists in this company.`, code: 'DUPLICATE_LOT_NUMBER' },
+        };
+      }
+
+      let cutterOverrideUsed = false;
+      let cutterWarning: string | null = null;
+      if (cutterRow) {
+        const numericMatch = lotNumber.match(/(\d+)$/);
+        const lotNumVal = numericMatch ? Number(numericMatch[1]) : null;
+        const isOutOfRange =
+          lotNumVal !== null &&
+          cutterRow.cutterLotRangeStart !== null &&
+          cutterRow.cutterLotRangeEnd !== null &&
+          (lotNumVal < cutterRow.cutterLotRangeStart || lotNumVal > cutterRow.cutterLotRangeEnd);
+
+        if (isOutOfRange) {
+          if (comp.cutterRangeMode === 'STRICT') {
+            if (!Boolean(b.allow_override)) {
+              return {
+                status: 422 as const,
+                body: {
+                  error: `Lot #${lotNumVal} is outside ${cutterRow.name}'s assigned Cutter range (${cutterRow.cutterLotRangeStart}-${cutterRow.cutterLotRangeEnd})`,
+                  code: 'CUTTER_RANGE_VIOLATION',
+                  can_override: hasSupervisorPrivilege(req, 'overrideWorkflowWarnings'),
+                },
+              };
+            }
+            if (!hasSupervisorPrivilege(req, 'overrideWorkflowWarnings')) {
+              return {
+                status: 403 as const,
+                body: { error: 'Supervisor permission required to override Cutter range', code: 'OVERRIDE_FORBIDDEN' },
+              };
+            }
+            if (cutterOverrideReason.length < 5) {
+              return {
+                status: 400 as const,
+                body: { error: 'A written override reason (at least 5 characters) is required for Cutter range override' },
+              };
+            }
+            cutterOverrideUsed = true;
+          } else {
+            cutterWarning = `Lot #${lotNumVal} is outside ${cutterRow.name}'s assigned range (${cutterRow.cutterLotRangeStart}-${cutterRow.cutterLotRangeEnd}).`;
+          }
+        }
+      }
+
       await tx.insert(lots).values({
         id,
         companyId: cid,
@@ -2519,7 +2612,7 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         productId: prod.id,
         productGroupId: prod.productGroupId ?? null,
         sizeGroupId: prod.sizeGroupId ?? null,
-        cutterId: b.cutter_id || null,
+        cutterId: cutterRow?.id || null,
         plannedQty,
         totalPieces: plannedQty,
         totalDozens: str4(totalDozensDec),
@@ -2530,17 +2623,212 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         snapshotMeta: snapshot.snapshotMeta,
         notes: String(b.notes || ''),
       });
-      if (!b.lot_number) {
-        await tx.update(companies).set({ nextLotSeq: comp.nextLotSeq + 1 }).where(eq(companies.id, cid));
+      const nextSeqToSave = (tx as unknown as { __nextLotSeq?: number }).__nextLotSeq;
+      if (nextSeqToSave) {
+        await tx.update(companies).set({ nextLotSeq: nextSeqToSave }).where(eq(companies.id, cid));
       }
+
+      const respBody = {
+        lot_id: id,
+        lot_number: lotNumber,
+        total_pieces: plannedQty,
+        total_dozens: round2(totalDozensDec),
+        ...(cutterWarning ? { cutter_warning: cutterWarning } : {}),
+      };
+      await storeIdempotency(tx, cid, 'CREATE_LOT', idempKey, 201, respBody);
+      return { status: 201 as const, body: respBody, lotNumber, cutterOverrideUsed };
     });
 
-    await logAudit(cid, req.dbUser!.id, cutterOverrideUsed ? 'CUTTER_RANGE_OVERRIDE' : 'CREATE_LOT', 'LOT', id, {
-      lot_number: lotNumber,
+    if (txResult.status !== 201) {
+      return res.status(txResult.status).json(txResult.body);
+    }
+
+    await logAudit(cid, req.dbUser!.id, txResult.cutterOverrideUsed ? 'CUTTER_RANGE_OVERRIDE' : 'CREATE_LOT', 'LOT', id, {
+      lot_number: txResult.lotNumber,
       planned_qty: plannedQty,
-      ...(cutterOverrideUsed ? { override_used: true, override_type: 'CUTTER_RANGE', override_reason: cutterOverrideReason } : {}),
+      ...(txResult.cutterOverrideUsed
+        ? { override_used: true, override_type: 'CUTTER_RANGE', override_reason: cutterOverrideReason }
+        : {}),
     });
-    res.status(201).json({ lot_id: id, lot_number: lotNumber, total_pieces: plannedQty, total_dozens: round2(totalDozensDec) });
+    res.status(201).json(txResult.body);
+  }));
+
+  router.patch('/lots/:lotId', requireAuth, attachDbUser, requireCompany, requirePerm('manageLots'), asyncRoute(async (req, res) => {
+    const cid = req.activeCompanyId!;
+    const comp = req.activeCompanyRow!;
+    const lotId = req.params.lotId;
+    const b = req.body || {};
+
+    const outcome = await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT id FROM lots WHERE id = ${lotId} AND company_id = ${cid} FOR UPDATE`);
+      const [lot] = await tx.select().from(lots).where(and(eq(lots.companyId, cid), eq(lots.id, lotId)));
+      if (!lot) return { status: 404 as const, body: { error: 'Lot not found' } };
+
+      const isLocked = lot.status === 'COMPLETED' || lot.status === 'CLOSED';
+      const updates: Partial<typeof lots.$inferInsert> = { updatedAt: new Date() };
+      const changed: Record<string, unknown> = {};
+
+      if (b.notes !== undefined) {
+        updates.notes = String(b.notes || '').slice(0, 500);
+        changed.notes = updates.notes;
+      }
+
+      if (b.sizes !== undefined) {
+        if (isLocked) {
+          return {
+            status: 422 as const,
+            body: { error: `Lot ${lot.lotNumber} is ${lot.status}; sizes cannot be changed.`, code: 'LOT_LOCKED' },
+          };
+        }
+        const [entries, bals, alts, defs, ledger] = await Promise.all([
+          tx.select({ id: productionEntries.id }).from(productionEntries).where(eq(productionEntries.lotId, lotId)).limit(1),
+          tx.select({ id: packerPieceBalances.id }).from(packerPieceBalances).where(eq(packerPieceBalances.lotId, lotId)).limit(1),
+          tx.select({ id: alterations.id }).from(alterations).where(eq(alterations.lotId, lotId)).limit(1),
+          tx.select({ id: defects.id }).from(defects).where(eq(defects.lotId, lotId)).limit(1),
+          tx.select({ id: workerEarningsLedger.id }).from(workerEarningsLedger).where(eq(workerEarningsLedger.lotId, lotId)).limit(1),
+        ]);
+        if (entries.length > 0 || bals.length > 0 || alts.length > 0 || defs.length > 0 || ledger.length > 0) {
+          return {
+            status: 422 as const,
+            body: {
+              error: 'Cannot edit sizes or planned quantities after production activity has started on this lot.',
+              code: 'LOT_IN_USE',
+            },
+          };
+        }
+        const nextSizes: Record<string, number> = {};
+        if (b.sizes && typeof b.sizes === 'object') {
+          for (const [k, v] of Object.entries(b.sizes)) {
+            const q = Math.floor(Number(v || 0));
+            if (q > 0) nextSizes[k] = q;
+          }
+        }
+        const nextPlanned = Object.values(nextSizes).reduce((sum, q) => sum + q, 0);
+        if (nextPlanned <= 0) {
+          return { status: 400 as const, body: { error: 'Total planned pieces must exceed zero.' } };
+        }
+        updates.sizesQty = nextSizes;
+        updates.plannedQty = nextPlanned;
+        updates.totalPieces = nextPlanned;
+        updates.totalDozens = str4(new Decimal(nextPlanned).div(12));
+        changed.previous_planned_qty = lot.plannedQty;
+        changed.planned_qty = nextPlanned;
+        changed.sizes = nextSizes;
+      }
+
+      if (b.cutter_id !== undefined) {
+        const nextCutterId = String(b.cutter_id || '').trim();
+        if (!nextCutterId) {
+          return { status: 400 as const, body: { error: 'Assigned Cutter cannot be empty.' } };
+        }
+        if (isLocked && nextCutterId !== lot.cutterId) {
+          return {
+            status: 422 as const,
+            body: { error: `Lot ${lot.lotNumber} is ${lot.status}; assigned Cutter cannot be changed.`, code: 'LOT_LOCKED' },
+          };
+        }
+        const [cutter] = await tx.select().from(workers).where(and(eq(workers.companyId, cid), eq(workers.id, nextCutterId)));
+        if (!cutter) return { status: 404 as const, body: { error: 'Selected Cutter not found' } };
+        if (!cutter.active) return { status: 422 as const, body: { error: `Worker "${cutter.name}" is inactive.`, code: 'CUTTER_INACTIVE' } };
+        if (cutter.primaryCategory !== 'CUTTER') {
+          return { status: 422 as const, body: { error: `Worker "${cutter.name}" is a ${cutter.primaryCategory}, not a CUTTER.`, code: 'INVALID_CUTTER_ROLE' } };
+        }
+
+        const numericMatch = lot.lotNumber.match(/(\d+)$/);
+        const lotNumVal = numericMatch ? Number(numericMatch[1]) : null;
+        const isOutOfRange =
+          lotNumVal !== null &&
+          cutter.cutterLotRangeStart !== null &&
+          cutter.cutterLotRangeEnd !== null &&
+          (lotNumVal < cutter.cutterLotRangeStart || lotNumVal > cutter.cutterLotRangeEnd);
+
+        if (comp.cutterRangeMode === 'STRICT' && isOutOfRange && nextCutterId !== lot.cutterId) {
+          const overrideReason = String(b.override_reason || '').trim();
+          if (!Boolean(b.allow_override)) {
+            return {
+              status: 422 as const,
+              body: {
+                error: `Lot #${lotNumVal} is outside ${cutter.name}'s assigned Cutter range (${cutter.cutterLotRangeStart}-${cutter.cutterLotRangeEnd})`,
+                code: 'CUTTER_RANGE_VIOLATION',
+                can_override: hasSupervisorPrivilege(req, 'overrideWorkflowWarnings'),
+              },
+            };
+          }
+          if (!hasSupervisorPrivilege(req, 'overrideWorkflowWarnings')) {
+            return { status: 403 as const, body: { error: 'Supervisor permission required to override Cutter range' } };
+          }
+          if (overrideReason.length < 5) {
+            return { status: 400 as const, body: { error: 'Enter a written override reason (at least 5 characters).' } };
+          }
+          changed.cutter_override_reason = overrideReason;
+        }
+
+        updates.cutterId = cutter.id;
+        changed.previous_cutter_id = lot.cutterId;
+        changed.cutter_id = cutter.id;
+        changed.cutter_name = cutter.name;
+      }
+
+      await tx.update(lots).set(updates).where(and(eq(lots.companyId, cid), eq(lots.id, lotId)));
+      await tx.insert(companyAuditLogs).values({
+        id: genId('aud'),
+        companyId: cid,
+        actorUserId: req.dbUser!.id,
+        action: 'UPDATE_LOT',
+        entityType: 'LOT',
+        entityId: lotId,
+        details: { lot_number: lot.lotNumber, ...changed },
+      });
+      return { status: 200 as const, body: { updated: true, lot_id: lotId } };
+    });
+
+    res.status(outcome.status).json(outcome.body);
+  }));
+
+  router.delete('/lots/:lotId', requireAuth, attachDbUser, requireCompany, requirePerm('manageLots'), asyncRoute(async (req, res) => {
+    const cid = req.activeCompanyId!;
+    const lotId = req.params.lotId;
+
+    const outcome = await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT id FROM lots WHERE id = ${lotId} AND company_id = ${cid} FOR UPDATE`);
+      const [lot] = await tx.select().from(lots).where(and(eq(lots.companyId, cid), eq(lots.id, lotId)));
+      if (!lot) return { status: 404 as const, body: { error: 'Lot not found' } };
+      if (lot.status === 'COMPLETED' || lot.status === 'CLOSED') {
+        return { status: 422 as const, body: { error: 'Completed lots cannot be deleted.', code: 'LOT_LOCKED' } };
+      }
+
+      const [entries, bals, alts, defs, ledger] = await Promise.all([
+        tx.select({ id: productionEntries.id }).from(productionEntries).where(eq(productionEntries.lotId, lotId)).limit(1),
+        tx.select({ id: packerPieceBalances.id }).from(packerPieceBalances).where(eq(packerPieceBalances.lotId, lotId)).limit(1),
+        tx.select({ id: alterations.id }).from(alterations).where(eq(alterations.lotId, lotId)).limit(1),
+        tx.select({ id: defects.id }).from(defects).where(eq(defects.lotId, lotId)).limit(1),
+        tx.select({ id: workerEarningsLedger.id }).from(workerEarningsLedger).where(eq(workerEarningsLedger.lotId, lotId)).limit(1),
+      ]);
+
+      if (entries.length > 0 || bals.length > 0 || alts.length > 0 || defs.length > 0 || ledger.length > 0) {
+        return {
+          status: 422 as const,
+          body: {
+            error: 'Cannot delete a lot that already has production entries, packer balances, alterations, defects, or worker earnings.',
+            code: 'LOT_IN_USE',
+          },
+        };
+      }
+
+      await tx.delete(lots).where(and(eq(lots.companyId, cid), eq(lots.id, lotId)));
+      await tx.insert(companyAuditLogs).values({
+        id: genId('aud'),
+        companyId: cid,
+        actorUserId: req.dbUser!.id,
+        action: 'DELETE_LOT',
+        entityType: 'LOT',
+        entityId: lotId,
+        details: { lot_number: lot.lotNumber, planned_qty: lot.plannedQty },
+      });
+      return { status: 200 as const, body: { deleted: true, lot_id: lotId } };
+    });
+
+    res.status(outcome.status).json(outcome.body);
   }));
 
   router.post('/lots/:lotId/stage-work/preview', requireAuth, attachDbUser, requireCompany, asyncRoute(async (req, res) => {
@@ -2617,13 +2905,24 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         )
       );
 
+    // Aggregate total stitched quantity per worker instead of overwriting duplicate rows
+    const aggregated = new Map<string, { worker_id: string; worker_name: string; worker_code: string; qty: number }>();
+    for (const r of entries) {
+      const existing = aggregated.get(r.w.id);
+      if (existing) {
+        existing.qty += Number(r.pe.assignedQty || 0);
+      } else {
+        aggregated.set(r.w.id, {
+          worker_id: r.w.id,
+          worker_name: r.w.name,
+          worker_code: r.w.code,
+          qty: Number(r.pe.assignedQty || 0),
+        });
+      }
+    }
+
     res.json({
-      stitchers: entries.map((r) => ({
-        worker_id: r.w.id,
-        worker_name: r.w.name,
-        worker_code: r.w.code,
-        qty: r.pe.assignedQty,
-      })),
+      stitchers: Array.from(aggregated.values()).sort((a, b) => b.qty - a.qty || a.worker_name.localeCompare(b.worker_name)),
     });
   }));
 
@@ -2656,7 +2955,9 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
       await tx.execute(sql`SELECT id FROM lots WHERE id = ${lotId} AND company_id = ${cid} FOR UPDATE`);
       const [lot] = await tx.select().from(lots).where(and(eq(lots.companyId, cid), eq(lots.id, lotId)));
       if (!lot) return { status: 404, body: { error: 'Lot not found' } };
-      if (lot.status === 'CLOSED') return { status: 422, body: { error: 'Lot is CLOSED', code: 'LOT_CLOSED' } };
+      if (lot.status === 'COMPLETED' || lot.status === 'CLOSED') {
+        return { status: 422, body: { error: `Lot ${lot.lotNumber} is ${lot.status} and locked for new production entries.`, code: 'LOT_LOCKED' } };
+      }
       if (stage === 'PRINTING' && !lot.snapshotMeta?.workflow?.PRINTING) {
         return { status: 422, body: { error: 'Printing stage is skipped for this product', code: 'STAGE_SKIPPED' } };
       }
@@ -2841,10 +3142,15 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
       await tx.execute(sql`SELECT id FROM lots WHERE id = ${lotId} AND company_id = ${cid} FOR UPDATE`);
       const [lot] = await tx.select().from(lots).where(and(eq(lots.companyId, cid), eq(lots.id, lotId)));
       if (!lot) return { status: 404, body: { error: 'Lot not found' } };
-      if (lot.status === 'CLOSED') return { status: 422, body: { error: 'Lot is CLOSED' } };
+      if (lot.status === 'COMPLETED' || lot.status === 'CLOSED') {
+        return { status: 422, body: { error: `Lot ${lot.lotNumber} is ${lot.status} and locked for Packing inspection.`, code: 'LOT_LOCKED' } };
+      }
 
       const [packer] = await tx.select().from(workers).where(and(eq(workers.companyId, cid), eq(workers.id, workerId)));
-      if (!packer || packer.primaryCategory !== 'PACKER' || !packer.eligibleStages.includes('PACKING')) {
+      if (!packer || !packer.active) {
+        return { status: 422, body: { error: 'Packing 3-way inspection split requires an active PACKER worker', code: 'PACKER_INACTIVE' } };
+      }
+      if (packer.primaryCategory !== 'PACKER' || !packer.eligibleStages.includes('PACKING')) {
         return { status: 422, body: { error: 'Packing 3-way inspection split requires an active PACKING-eligible PACKER worker', code: 'PACKER_ONLY' } };
       }
 
@@ -2922,9 +3228,49 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
       const ruleId = typeof b.penalty_rule_id === 'string' && b.penalty_rule_id ? b.penalty_rule_id : null;
       if (defectiveQty > 0 && ruleId) {
         const [rule] = await tx.select().from(defectPenaltyRules).where(and(eq(defectPenaltyRules.companyId, cid), eq(defectPenaltyRules.id, ruleId)));
-        if (rule) {
-          penaltyAmount = rule.penaltyBasis === 'PER_PIECE' ? round2(dec(rule.penaltyAmount).mul(defectiveQty)) : round2(rule.penaltyAmount);
+        if (!rule || !rule.active) {
+          return { status: 422, body: { error: 'Selected defect penalty rule is missing or inactive.', code: 'INVALID_PENALTY_RULE' } };
         }
+        penaltyAmount = rule.penaltyBasis === 'PER_PIECE' ? round2(dec(rule.penaltyAmount).mul(defectiveQty)) : round2(rule.penaltyAmount);
+      }
+
+      const defaultStitcherId = typeof b.original_stitcher_id === 'string' && b.original_stitcher_id ? b.original_stitcher_id : null;
+      if (defaultStitcherId) {
+        const [defStc] = await tx.select().from(workers).where(and(eq(workers.companyId, cid), eq(workers.id, defaultStitcherId)));
+        if (!defStc || !defStc.eligibleStages.includes('STITCHING')) {
+          return { status: 422, body: { error: 'Original stitcher must be a Stitching-eligible worker in this company.', code: 'INVALID_STITCHER' } };
+        }
+      }
+
+      let validatedAllocs: Array<{ stitcher_id: string; qty: number }> | null = null;
+      if (Array.isArray(b.stitcher_allocations) && b.stitcher_allocations.length > 0 && (alterationQty > 0 || defectiveQty > 0)) {
+        const expectedAllocQty = alterationQty > 0 ? alterationQty : defectiveQty;
+        const parsedAllocs: Array<{ stitcher_id: string; qty: number }> = [];
+        let allocSum = 0;
+        for (const rawAl of b.stitcher_allocations as Array<{ stitcher_id?: unknown; qty?: unknown }>) {
+          const stcId = String(rawAl?.stitcher_id || '').trim();
+          const q = Number(rawAl?.qty);
+          if (!stcId || !Number.isInteger(q) || q < 0) {
+            return { status: 422, body: { error: 'Stitcher allocations must specify valid stitchers and non-negative whole quantities.', code: 'INVALID_STITCHER_ALLOCATIONS' } };
+          }
+          if (q === 0) continue;
+          const [stcWorker] = await tx.select().from(workers).where(and(eq(workers.companyId, cid), eq(workers.id, stcId)));
+          if (!stcWorker || !stcWorker.eligibleStages.includes('STITCHING')) {
+            return { status: 422, body: { error: 'Every stitcher allocation must reference a Stitching-eligible worker in this company.', code: 'INVALID_STITCHER' } };
+          }
+          parsedAllocs.push({ stitcher_id: stcId, qty: q });
+          allocSum += q;
+        }
+        if (allocSum !== expectedAllocQty) {
+          return {
+            status: 422,
+            body: {
+              error: `Stitcher allocations total (${allocSum} pcs) must equal ${alterationQty > 0 ? 'Alteration' : 'Defective'} quantity (${expectedAllocQty} pcs).`,
+              code: 'INVALID_STITCHER_ALLOCATIONS',
+            },
+          };
+        }
+        validatedAllocs = parsedAllocs;
       }
 
       await tx.insert(productionEntries).values({
@@ -2946,7 +3292,6 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         grossWage: str2(packerWage),
       });
 
-      const defaultStitcherId = typeof b.original_stitcher_id === 'string' && b.original_stitcher_id ? b.original_stitcher_id : null;
       await tx.insert(packingSplitEntries).values({
         id: splitId,
         companyId: cid,
@@ -2997,8 +3342,8 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         const altBasisSnap = stcBaseSnap?.rate_basis === 'PER_PIECE' ? 'PER_PIECE' : stcBaseSnap?.rate_basis === 'PER_LOT' ? 'PER_LOT' : 'PER_DOZEN';
 
         const allocs: Array<{ stitcher_id: string | null; qty: number }> =
-          Array.isArray(b.stitcher_allocations) && b.stitcher_allocations.length > 0
-            ? b.stitcher_allocations.map((a: { stitcher_id: string; qty: number }) => ({ stitcher_id: a.stitcher_id, qty: Number(a.qty) }))
+          validatedAllocs && validatedAllocs.length > 0
+            ? validatedAllocs
             : [{ stitcher_id: defaultStitcherId, qty: alterationQty }];
 
         for (const al of allocs) {
@@ -3039,8 +3384,8 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
       if (defectiveQty > 0) {
         // Determine stitcher penalty targets (respecting multi-stitcher allocations when present)
         const allocsForPenalty: Array<{ stitcher_id: string | null; qty: number }> =
-          Array.isArray(b.stitcher_allocations) && b.stitcher_allocations.length > 0
-            ? b.stitcher_allocations.map((a: { stitcher_id: string; qty: number }) => ({ stitcher_id: a.stitcher_id, qty: Number(a.qty) }))
+          validatedAllocs && validatedAllocs.length > 0
+            ? validatedAllocs
             : [{ stitcher_id: defaultStitcherId, qty: defectiveQty }];
 
         let totalActualDeducted = new Decimal(0);
@@ -3176,19 +3521,71 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
   router.post('/lots/:lotId/complete', requireAuth, attachDbUser, requireCompany, requirePerm('manageLots'), asyncRoute(async (req, res) => {
     const cid = req.activeCompanyId!;
     const lotId = req.params.lotId;
-    const [lot] = await db.select().from(lots).where(and(eq(lots.companyId, cid), eq(lots.id, lotId)));
-    if (!lot) return res.status(404).json({ error: 'Lot not found' });
-
-    const gate = await checkCompletionGates(cid, lot);
-    if (!gate.eligible) {
-      return res.status(422).json({ error: `Completion blocked: ${gate.blockers.join('; ')}`, blockers: gate.blockers, code: 'LOT_COMPLETION_BLOCKED' });
+    const idempKey = readIdempotencyKey(req);
+    const idempHit = await lookupIdempotency(cid, 'COMPLETE_LOT', idempKey);
+    if (idempHit) {
+      return res.status(idempHit.responseStatus).json(idempHit.responseBody);
     }
 
-    await db.transaction(async (tx) => {
+    const outcome = await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT id FROM lots WHERE id = ${lotId} AND company_id = ${cid} FOR UPDATE`);
+      const [lot] = await tx.select().from(lots).where(and(eq(lots.companyId, cid), eq(lots.id, lotId)));
+      if (!lot) return { status: 404 as const, body: { error: 'Lot not found' } };
+      if (lot.status === 'COMPLETED' || lot.status === 'CLOSED') {
+        return { status: 409 as const, body: { error: `Lot ${lot.lotNumber} is already ${lot.status}.`, code: 'LOT_ALREADY_COMPLETED' } };
+      }
+
+      const wf = lot.snapshotMeta?.workflow ?? { CUTTING: true, PRINTING: true, STITCHING: true, PACKING: true };
+      const reqStages: ProductionStage[] = (['CUTTING', 'PRINTING', 'STITCHING', 'PACKING'] as ProductionStage[]).filter(
+        (s) => wf[s] !== false
+      );
+      const entries = await tx
+        .select()
+        .from(productionEntries)
+        .where(and(eq(productionEntries.lotId, lot.id), ne(productionEntries.status, 'REVERSED')));
+      const recorded = new Set(entries.map((e) => e.stage));
+      const blockers: string[] = [];
+      const missing = reqStages.filter((s) => !recorded.has(s));
+      if (missing.length > 0) blockers.push(`Missing stage output: ${missing.join(', ')}`);
+
+      const openBal = await tx
+        .select()
+        .from(packerPieceBalances)
+        .where(and(eq(packerPieceBalances.companyId, cid), eq(packerPieceBalances.lotId, lot.id), ne(packerPieceBalances.status, 'RECONCILED')));
+      const openPackerQty = openBal.reduce((a, b) => a + b.outstandingQty, 0);
+      if (openPackerQty > 0) blockers.push(`${openPackerQty} physical piece(s) outstanding with Packer`);
+
+      const openAlts = await tx
+        .select()
+        .from(alterations)
+        .where(and(eq(alterations.companyId, cid), eq(alterations.lotId, lot.id), ne(alterations.status, 'CORRECTED_RETURNED')));
+      const openAltQty = openAlts.reduce((a, al) => a + Math.max(0, al.qty - al.returnedQty), 0);
+      if (openAltQty > 0) blockers.push(`${openAltQty} piece(s) pending alteration through Stitching`);
+
+      if (blockers.length > 0) {
+        return {
+          status: 422 as const,
+          body: { error: `Completion blocked: ${blockers.join('; ')}`, blockers, code: 'LOT_COMPLETION_BLOCKED' },
+        };
+      }
+
+      const respBody = { completed: true, lot_id: lotId, lot_number: lot.lotNumber };
       await tx.update(lots).set({ status: 'COMPLETED', completedAt: new Date(), updatedAt: new Date() }).where(eq(lots.id, lotId));
       await recalculateWorkerHolds(tx, cid, lotId, `lot_completed_${lot.lotNumber}`);
+      await tx.insert(companyAuditLogs).values({
+        id: genId('aud'),
+        companyId: cid,
+        actorUserId: req.dbUser!.id,
+        action: 'COMPLETE_LOT',
+        entityType: 'LOT',
+        entityId: lotId,
+        details: { lot_number: lot.lotNumber, total_pieces: lot.totalPieces },
+      });
+      await storeIdempotency(tx, cid, 'COMPLETE_LOT', idempKey, 200, respBody);
+      return { status: 200 as const, body: respBody };
     });
-    res.json({ completed: true });
+
+    res.status(outcome.status).json(outcome.body);
   }));
 
   // =========================================================================
@@ -3239,9 +3636,16 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
 
   router.post('/packer-balances', requireAuth, attachDbUser, requireCompany, requirePerm('manageProduction'), asyncRoute(async (req, res) => {
     const cid = req.activeCompanyId!;
+    const idempKey = readIdempotencyKey(req);
+    const idempHit = await lookupIdempotency(cid, 'CREATE_PACKER_BALANCE', idempKey);
+    if (idempHit) return res.status(idempHit.responseStatus).json(idempHit.responseBody);
+
     const b = req.body || {};
     const [packer] = await db.select().from(workers).where(and(eq(workers.companyId, cid), eq(workers.id, String(b.packer_id))));
-    if (!packer || packer.primaryCategory !== 'PACKER') {
+    if (!packer || !packer.active) {
+      return res.status(422).json({ error: 'Only active PACKER workers may hold Packer Physical Piece Balances', code: 'PACKER_INACTIVE' });
+    }
+    if (packer.primaryCategory !== 'PACKER') {
       return res.status(422).json({ error: 'Only PACKER workers may hold Packer Physical Piece Balances', code: 'PACKER_ONLY' });
     }
     const qty = Math.floor(Number(b.qty || 0));
@@ -3251,15 +3655,21 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
     const outcome = await db.transaction(async (tx) => {
       const lotId = String(b.lot_id || '');
       const productId = String(b.product_id || '');
+      await tx.execute(sql`SELECT id FROM lots WHERE id = ${lotId} AND company_id = ${cid} FOR UPDATE`);
       const [lot] = await tx.select().from(lots).where(and(eq(lots.companyId, cid), eq(lots.id, lotId)));
       if (!lot) return { status: 404, body: { error: 'Lot not found in active company', code: 'LOT_NOT_FOUND' } };
+      if (lot.status === 'COMPLETED' || lot.status === 'CLOSED') {
+        return { status: 422, body: { error: `Lot ${lot.lotNumber} is ${lot.status}; new packer balances cannot be issued.`, code: 'LOT_LOCKED' } };
+      }
       const [prod] = await tx.select().from(products).where(and(eq(products.companyId, cid), eq(products.id, productId)));
       if (!prod || lot.productId !== prod.id) {
         return { status: 422, body: { error: 'Product does not belong to selected Lot in active company', code: 'LOT_PRODUCT_MISMATCH' } };
       }
       if (b.original_stitcher_id) {
         const [st] = await tx.select().from(workers).where(and(eq(workers.companyId, cid), eq(workers.id, String(b.original_stitcher_id))));
-        if (!st) return { status: 404, body: { error: 'Original stitcher not found in active company' } };
+        if (!st || !st.eligibleStages.includes('STITCHING')) {
+          return { status: 422, body: { error: 'Original stitcher must be a Stitching-eligible worker in active company', code: 'INVALID_STITCHER' } };
+        }
       }
 
       await tx.insert(packerPieceBalances).values({
@@ -3275,19 +3685,41 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         status: 'OPEN',
       });
       await recalculateWorkerHolds(tx, cid, lot.id);
-      return { status: 201, body: { balance_id: id } };
+      await tx.insert(companyAuditLogs).values({
+        id: genId('aud'),
+        companyId: cid,
+        actorUserId: req.dbUser!.id,
+        action: 'ISSUE_PACKER_BALANCE',
+        entityType: 'PACKER_BALANCE',
+        entityId: id,
+        details: { lot_id: lot.id, lot_number: lot.lotNumber, packer_id: packer.id, qty, size_code: String(b.size_code || 'ALL') },
+      });
+      const respBody = { balance_id: id };
+      await storeIdempotency(tx, cid, 'CREATE_PACKER_BALANCE', idempKey, 201, respBody);
+      return { status: 201, body: respBody };
     });
     res.status(outcome.status).json(outcome.body);
   }));
 
   router.post('/packer-balances/reconcile-fifo', requireAuth, attachDbUser, requireCompany, requirePerm('manageProduction'), asyncRoute(async (req, res) => {
     const cid = req.activeCompanyId!;
+    const idempKey = readIdempotencyKey(req);
+    const idempHit = await lookupIdempotency(cid, 'RECONCILE_PACKER_FIFO', idempKey);
+    if (idempHit) return res.status(idempHit.responseStatus).json(idempHit.responseBody);
+
     const packerId = String(req.body?.packer_id || '');
     const qtyToReconcile = Math.floor(Number(req.body?.qty || 0));
     const notes = String(req.body?.notes || 'FIFO Reconciled');
     if (!packerId || qtyToReconcile <= 0) return res.status(400).json({ error: 'packer_id and positive qty required' });
 
+    const [packer] = await db.select().from(workers).where(and(eq(workers.companyId, cid), eq(workers.id, packerId)));
+    if (!packer) return res.status(404).json({ error: 'Packer not found in active company' });
+
     const result = await db.transaction(async (tx) => {
+      // Lock open packer piece balances atomically to prevent concurrent over-reconciliation
+      await tx.execute(
+        sql`SELECT id FROM packer_piece_balances WHERE company_id = ${cid} AND packer_id = ${packerId} AND status <> 'RECONCILED' FOR UPDATE`
+      );
       const openRows = await tx
         .select()
         .from(packerPieceBalances)
@@ -3335,7 +3767,19 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         await recalculateWorkerHolds(tx, cid, lId, 'fifo_reconciled');
       }
 
-      return { status: 200, body: { reconciled: qtyToReconcile, allocations } };
+      await tx.insert(companyAuditLogs).values({
+        id: genId('aud'),
+        companyId: cid,
+        actorUserId: req.dbUser!.id,
+        action: 'RECONCILE_PACKER_FIFO',
+        entityType: 'PACKER',
+        entityId: packerId,
+        details: { packer_name: packer.name, qty_reconciled: qtyToReconcile, allocations, notes },
+      });
+
+      const respBody = { reconciled: qtyToReconcile, allocations };
+      await storeIdempotency(tx, cid, 'RECONCILE_PACKER_FIFO', idempKey, 200, respBody);
+      return { status: 200, body: respBody };
     });
 
     res.status(result.status).json(result.body);
@@ -3410,15 +3854,23 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
 
   router.post('/alterations', requireAuth, attachDbUser, requireCompany, requirePerm('manageProduction'), asyncRoute(async (req, res) => {
     const cid = req.activeCompanyId!;
+    const idempKey = readIdempotencyKey(req);
+    const idempHit = await lookupIdempotency(cid, 'CREATE_ALTERATION', idempKey);
+    if (idempHit) return res.status(idempHit.responseStatus).json(idempHit.responseBody);
+
     const sourceBalId = String(req.body?.source_balance_id || '');
     const qty = Math.floor(Number(req.body?.qty || 0));
 
     const outcome = await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT id FROM packer_piece_balances WHERE id = ${sourceBalId} AND company_id = ${cid} FOR UPDATE`);
       const [bal] = await tx
         .select()
         .from(packerPieceBalances)
         .where(and(eq(packerPieceBalances.companyId, cid), eq(packerPieceBalances.id, sourceBalId)));
       if (!bal) return { status: 404, body: { error: 'Packer piece balance not found' } };
+      if (bal.status === 'RECONCILED' || bal.outstandingQty <= 0) {
+        return { status: 422, body: { error: 'Cannot flag an alteration against a reconciled balance with zero open pieces.', code: 'BALANCE_RECONCILED' } };
+      }
 
       const existingAlts = await tx
         .select()
@@ -3441,6 +3893,7 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
       const altBasisSnap = stcBaseSnap?.rate_basis === 'PER_PIECE' ? 'PER_PIECE' : stcBaseSnap?.rate_basis === 'PER_LOT' ? 'PER_LOT' : 'PER_DOZEN';
 
       const id = genId('alt');
+      const reason = String(req.body?.reason || 'Manual alteration flag').trim();
       await tx.insert(alterations).values({
         id,
         companyId: cid,
@@ -3451,38 +3904,84 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         originalStitcherId: bal.originalStitcherId,
         sizeCode: bal.sizeCode,
         qty,
-        reason: String(req.body?.reason || 'Manual alteration flag'),
+        reason,
         alterationRateSnapshot: str4(stcBaseSnap?.alteration_rate ?? 0),
         alterationRateBasisSnapshot: altBasisSnap,
         status: 'PENDING',
       });
-      return { status: 201, body: { alteration_id: id } };
+      await tx.insert(companyAuditLogs).values({
+        id: genId('aud'),
+        companyId: cid,
+        actorUserId: req.dbUser!.id,
+        action: 'CREATE_ALTERATION',
+        entityType: 'ALTERATION',
+        entityId: id,
+        details: { lot_id: bal.lotId, source_balance_id: bal.id, qty, reason },
+      });
+      const respBody = { alteration_id: id };
+      await storeIdempotency(tx, cid, 'CREATE_ALTERATION', idempKey, 201, respBody);
+      return { status: 201, body: respBody };
     });
     res.status(outcome.status).json(outcome.body);
   }));
 
   router.post('/alterations/:alterationId/assign', requireAuth, attachDbUser, requireCompany, requirePerm('manageProduction'), asyncRoute(async (req, res) => {
     const cid = req.activeCompanyId!;
+    const altId = req.params.alterationId;
     const workerId = String(req.body?.alteration_worker_id || '');
     const [worker] = await db.select().from(workers).where(and(eq(workers.companyId, cid), eq(workers.id, workerId)));
-    if (!worker || !worker.eligibleStages.includes('STITCHING')) {
-      return res.status(422).json({ error: 'Alteration may ONLY be assigned to a worker eligible for STITCHING', code: 'STITCHING_WORKER_REQUIRED' });
+    if (!worker || !worker.active || !worker.eligibleStages.includes('STITCHING')) {
+      return res.status(422).json({ error: 'Alteration may ONLY be assigned to an active worker eligible for STITCHING', code: 'STITCHING_WORKER_REQUIRED' });
     }
-    await db
-      .update(alterations)
-      .set({ alterationWorkerId: workerId, status: 'IN_STITCHING', updatedAt: new Date() })
-      .where(and(eq(alterations.companyId, cid), eq(alterations.id, req.params.alterationId)));
-    res.json({ assigned: true });
+
+    const outcome = await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT id FROM alterations WHERE id = ${altId} AND company_id = ${cid} FOR UPDATE`);
+      const [alt] = await tx.select().from(alterations).where(and(eq(alterations.companyId, cid), eq(alterations.id, altId)));
+      if (!alt) return { status: 404 as const, body: { error: 'Alteration record not found' } };
+      if (alt.status === 'CORRECTED_RETURNED') {
+        return { status: 422 as const, body: { error: 'Cannot reassign a closed alteration record.', code: 'ALTERATION_CLOSED' } };
+      }
+
+      await tx
+        .update(alterations)
+        .set({ alterationWorkerId: workerId, status: alt.returnedQty > 0 ? 'PARTIALLY_RETURNED' : 'IN_STITCHING', updatedAt: new Date() })
+        .where(and(eq(alterations.companyId, cid), eq(alterations.id, altId)));
+
+      await tx.insert(companyAuditLogs).values({
+        id: genId('aud'),
+        companyId: cid,
+        actorUserId: req.dbUser!.id,
+        action: 'ASSIGN_ALTERATION',
+        entityType: 'ALTERATION',
+        entityId: altId,
+        details: { lot_id: alt.lotId, alteration_worker_id: workerId, alteration_worker_name: worker.name },
+      });
+      return { status: 200 as const, body: { assigned: true, alteration_id: altId, alteration_worker_id: workerId } };
+    });
+
+    res.status(outcome.status).json(outcome.body);
   }));
 
   router.post('/alterations/:alterationId/return', requireAuth, attachDbUser, requireCompany, requirePerm('manageProduction'), asyncRoute(async (req, res) => {
     const cid = req.activeCompanyId!;
+    const altId = req.params.alterationId;
+    const idempKey = readIdempotencyKey(req);
+    const idempHit = await lookupIdempotency(cid, 'RETURN_ALTERATION', idempKey);
+    if (idempHit) return res.status(idempHit.responseStatus).json(idempHit.responseBody);
+
     const returnQty = Math.floor(Number(req.body?.return_qty || 0));
     const alsoReconcilePacker = Boolean(req.body?.reconcile_packer_balance);
 
     const result = await db.transaction(async (tx) => {
-      const [alt] = await tx.select().from(alterations).where(and(eq(alterations.companyId, cid), eq(alterations.id, req.params.alterationId)));
+      await tx.execute(sql`SELECT id FROM alterations WHERE id = ${altId} AND company_id = ${cid} FOR UPDATE`);
+      const [alt] = await tx.select().from(alterations).where(and(eq(alterations.companyId, cid), eq(alterations.id, altId)));
       if (!alt) return { status: 404, body: { error: 'Alteration record not found' } };
+      if (alt.status === 'CORRECTED_RETURNED') {
+        return { status: 422, body: { error: 'Alteration is already fully returned and closed.', code: 'ALTERATION_CLOSED' } };
+      }
+      if (alt.status === 'PENDING' || !alt.alterationWorkerId) {
+        return { status: 422, body: { error: 'Assign an active Stitching worker before returning alteration pieces.', code: 'ALTERATION_UNASSIGNED' } };
+      }
       const remaining = Math.max(0, alt.qty - alt.returnedQty);
       if (returnQty <= 0 || returnQty > remaining) {
         return { status: 422, body: { error: `Return quantity must be between 1 and ${remaining}` } };
@@ -3530,6 +4029,7 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
       // Optional atomic Packer piece balance reconciliation linked directly to this alteration return
       let reconciledQty = 0;
       if (alsoReconcilePacker && alt.sourceBalanceId) {
+        await tx.execute(sql`SELECT id FROM packer_piece_balances WHERE id = ${alt.sourceBalanceId} AND company_id = ${cid} FOR UPDATE`);
         const [bal] = await tx
           .select()
           .from(packerPieceBalances)
@@ -3562,10 +4062,19 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
       }
 
       await recalculateWorkerHolds(tx, cid, alt.lotId);
-      return {
-        status: 200,
-        body: { returned_qty: nextReturned, remaining_qty: alt.qty - nextReturned, status: nextStatus, reconciled_packer_qty: reconciledQty },
-      };
+      await tx.insert(companyAuditLogs).values({
+        id: genId('aud'),
+        companyId: cid,
+        actorUserId: req.dbUser!.id,
+        action: 'RETURN_ALTERATION',
+        entityType: 'ALTERATION',
+        entityId: alt.id,
+        details: { lot_id: alt.lotId, return_qty: returnQty, status: nextStatus, reconciled_packer_qty: reconciledQty },
+      });
+
+      const respBody = { returned_qty: nextReturned, remaining_qty: alt.qty - nextReturned, status: nextStatus, reconciled_packer_qty: reconciledQty };
+      await storeIdempotency(tx, cid, 'RETURN_ALTERATION', idempKey, 200, respBody);
+      return { status: 200, body: respBody };
     });
 
     res.status(result.status).json(result.body);
@@ -3584,13 +4093,26 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
       return res.status(400).json({ error: 'A clear written reversal reason is required' });
     }
 
+    const idempKey = readIdempotencyKey(req);
+    const idempHit = await lookupIdempotency(cid, 'REVERSE_PRODUCTION_ENTRY', idempKey);
+    if (idempHit) return res.status(idempHit.responseStatus).json(idempHit.responseBody);
+
     const outcome = await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT id FROM production_entries WHERE id = ${entryId} AND company_id = ${cid} FOR UPDATE`);
       const [pe] = await tx
         .select()
         .from(productionEntries)
         .where(and(eq(productionEntries.companyId, cid), eq(productionEntries.id, entryId)));
       if (!pe) return { status: 404, body: { error: 'Production entry not found' } };
       if (pe.status === 'REVERSED') return { status: 422, body: { error: 'Entry is already reversed' } };
+
+      const [parentLot] = await tx.select({ status: lots.status, lotNumber: lots.lotNumber }).from(lots).where(eq(lots.id, pe.lotId));
+      if (parentLot && (parentLot.status === 'COMPLETED' || parentLot.status === 'CLOSED')) {
+        return {
+          status: 422,
+          body: { error: `Cannot reverse an entry on ${parentLot.status} lot ${parentLot.lotNumber}.`, code: 'LOT_LOCKED' },
+        };
+      }
 
       const linkedLedger = await tx
         .select()
@@ -3650,7 +4172,9 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
       });
 
       await recalculateWorkerHolds(tx, cid, pe.lotId, `reversed_${pe.id}`);
-      return { status: 200, body: { reversed: true, entry_id: pe.id, reversed_earnings: linkedLedger.length } };
+      const respBody = { reversed: true, entry_id: pe.id, reversed_earnings: linkedLedger.length };
+      await storeIdempotency(tx, cid, 'REVERSE_PRODUCTION_ENTRY', idempKey, 200, respBody);
+      return { status: 200, body: respBody };
     });
 
     res.status(outcome.status).json(outcome.body);

@@ -1,7 +1,8 @@
-import React, { useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react';
-import { Search } from 'lucide-react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { RefreshCw, Search } from 'lucide-react';
 import { useNexusStore } from '../../hooks/useNexusStore';
-import { apiRequest, getCachedApi } from '../../lib/api';
+import { apiRequest, createIdempotencyKey, getCachedApi } from '../../lib/api';
+import { aggregateStitcherTotals, isLotLockedStatus } from '../../lib/smartErp';
 import { formatDate, formatNumber } from '../../lib/validation';
 import { CalcNumberInput } from '../ui/CalcNumberInput';
 import { HybridSelect } from '../ui/HybridSelect';
@@ -44,6 +45,7 @@ interface LotRow {
   lot_number: string;
   product_id: string;
   product_name: string;
+  status?: string;
   sizes: Record<string, number>;
 }
 
@@ -75,16 +77,26 @@ export function PackerBalanceView() {
   const [search, setSearch] = useState('');
   const deferredSearch = useDeferredValue(search);
   const [statusFilter, setStatusFilter] = useState('ALL');
+  const [submittingFifo, setSubmittingFifo] = useState(false);
+  const [submittingIssue, setSubmittingIssue] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+
+  const fifoKeyRef = useRef<string>(createIdempotencyKey('fifo'));
+  const issueKeyRef = useRef<string>(createIdempotencyKey('ppb'));
+  const lastAutoLinkedLotRef = useRef<string>('');
+  const userPinnedStitcherRef = useRef<boolean>(false);
 
   const packers = useMemo(() => workers.filter((w) => w.active === 1 && w.primary_category === 'PACKER'), [workers]);
   const stitchers = useMemo(() => workers.filter((w) => w.active === 1 && w.primary_category === 'STITCHER'), [workers]);
+  const openLots = useMemo(() => lots.filter((l) => !isLotLockedStatus(l.status)), [lots]);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (opts?: { fresh?: boolean }) => {
+    const reqOpts = opts?.fresh ? { fresh: true } : undefined;
     try {
       const [bRes, wRes, lRes] = await Promise.all([
-        apiRequest<{ balances: Balance[]; logs: ReconLog[] }>('/packer-balances'),
-        apiRequest<{ workers: WorkerRow[] }>('/workers'),
-        apiRequest<{ lots: LotRow[] }>('/lots'),
+        apiRequest<{ balances: Balance[]; logs: ReconLog[] }>('/packer-balances', reqOpts),
+        apiRequest<{ workers: WorkerRow[] }>('/workers', reqOpts),
+        apiRequest<{ lots: LotRow[] }>('/lots', reqOpts),
       ]);
       setBalances(bRes.balances);
       setLogs(bRes.logs);
@@ -93,27 +105,39 @@ export function PackerBalanceView() {
 
       const pList = wRes.workers.filter((w) => w.active === 1 && w.primary_category === 'PACKER');
       const sList = wRes.workers.filter((w) => w.active === 1 && w.primary_category === 'STITCHER');
+      const activeLots = lRes.lots.filter((l) => !isLotLockedStatus(l.status));
       if (pList.length) {
-        setFifoForm((p) => (p.packer_id ? p : { ...p, packer_id: pList[0].worker_id }));
-        const firstLot = lRes.lots[0];
+        setFifoForm((p) => (p.packer_id && pList.some((x) => x.worker_id === p.packer_id) ? p : { ...p, packer_id: pList[0].worker_id }));
+        const firstLot = activeLots[0];
         const firstSizes = Object.keys(firstLot?.sizes ?? {});
-        setIssueForm((p) =>
-          p.packer_id
-            ? p
-            : {
-                ...p,
-                packer_id: pList[0].worker_id,
-                lot_id: firstLot?.lot_id || '',
-                product_id: firstLot?.product_id || '',
-                original_stitcher_id: sList[0]?.worker_id || '',
-                size_code: firstSizes[0] || 'ALL',
-              }
-        );
+        setIssueForm((p) => {
+          const validPacker = p.packer_id && pList.some((x) => x.worker_id === p.packer_id);
+          const validLot = p.lot_id && activeLots.some((l) => l.lot_id === p.lot_id);
+          if (validPacker && validLot) return p;
+          return {
+            ...p,
+            packer_id: validPacker ? p.packer_id : pList[0].worker_id,
+            lot_id: validLot ? p.lot_id : firstLot?.lot_id || '',
+            product_id: validLot ? p.product_id : firstLot?.product_id || '',
+            original_stitcher_id: p.original_stitcher_id || sList[0]?.worker_id || '',
+            size_code: validLot ? p.size_code : firstSizes[0] || 'ALL',
+          };
+        });
       }
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to load packer balances');
     }
   }, [notify]);
+
+  const handleManualRefresh = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await load({ fresh: true });
+    } finally {
+      setRefreshing(false);
+    }
+  };
 
   useEffect(() => {
     if (!session?.active_company) return;
@@ -126,6 +150,14 @@ export function PackerBalanceView() {
     clearNavigationTarget();
   }, [navigationTarget, clearNavigationTarget]);
 
+  useEffect(() => {
+    fifoKeyRef.current = createIdempotencyKey('fifo');
+  }, [fifoForm.packer_id, fifoForm.qty, fifoForm.notes]);
+
+  useEffect(() => {
+    issueKeyRef.current = createIdempotencyKey('ppb');
+  }, [issueForm.packer_id, issueForm.lot_id, issueForm.original_stitcher_id, issueForm.size_code, issueForm.qty]);
+
   const [lotStitcherHint, setLotStitcherHint] = useState<string | null>(null);
 
   useEffect(() => {
@@ -133,16 +165,25 @@ export function PackerBalanceView() {
       setLotStitcherHint(null);
       return;
     }
+    const lotChanged = lastAutoLinkedLotRef.current !== issueForm.lot_id;
+    if (lotChanged) {
+      lastAutoLinkedLotRef.current = issueForm.lot_id;
+      userPinnedStitcherRef.current = false;
+    }
     let cancelled = false;
-    apiRequest<{ stitchers: Array<{ worker_id: string; worker_name: string }> }>(`/lots/${issueForm.lot_id}/stitchers`)
+    apiRequest<{ stitchers: Array<{ worker_id: string; worker_name: string; worker_code: string; qty: number }> }>(
+      `/lots/${issueForm.lot_id}/stitchers`
+    )
       .then((res) => {
         if (cancelled) return;
-        const unique = Array.from(new Map(res.stitchers.map((s) => [s.worker_id, s])).values());
-        if (unique.length === 1) {
-          setIssueForm((prev) => ({ ...prev, original_stitcher_id: unique[0].worker_id }));
-          setLotStitcherHint(`Auto-linked from Lot: ${unique[0].worker_name} · Editable`);
-        } else if (unique.length > 1) {
-          setLotStitcherHint(`${unique.length} stitchers worked on this Lot · Pick one`);
+        const aggregated = aggregateStitcherTotals(res.stitchers);
+        if (aggregated.length === 1) {
+          if (!userPinnedStitcherRef.current) {
+            setIssueForm((prev) => ({ ...prev, original_stitcher_id: aggregated[0].worker_id }));
+          }
+          setLotStitcherHint(`Auto-linked from Lot: ${aggregated[0].worker_name} (${formatNumber(aggregated[0].qty)} stitched)`);
+        } else if (aggregated.length > 1) {
+          setLotStitcherHint(`${aggregated.length} stitchers worked on this Lot · Pick one`);
         } else {
           setLotStitcherHint(null);
         }
@@ -184,36 +225,69 @@ export function PackerBalanceView() {
     return keys.length ? keys : ['ALL'];
   }, [selectedIssueLot]);
 
+  const fifoQtyInvalid =
+    fifoPackerOpenQty > 0 && (!Number.isInteger(fifoForm.qty) || fifoForm.qty < 1 || fifoForm.qty > fifoPackerOpenQty);
+
   const reconcileFifo = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingFifo) return;
+    if (fifoPackerOpenQty <= 0) {
+      notify('error', 'Selected Packer has no open balance to reconcile.');
+      return;
+    }
+    if (fifoQtyInvalid) {
+      notify('error', `Enter a whole quantity between 1 and ${fifoPackerOpenQty} pcs.`);
+      return;
+    }
+    setSubmittingFifo(true);
     try {
       const res = await apiRequest<{ reconciled: number; allocations: Array<{ size_code: string; allocated: number }> }>(
         '/packer-balances/reconcile-fifo',
-        { method: 'POST', body: { ...fifoForm, qty: Number(fifoForm.qty) } }
+        {
+          method: 'POST',
+          headers: { 'Idempotency-Key': fifoKeyRef.current },
+          body: { ...fifoForm, qty: Number(fifoForm.qty) },
+        }
       );
+      fifoKeyRef.current = createIdempotencyKey('fifo');
       notify(
         'success',
         `FIFO reconciled ${res.reconciled} pcs (${res.allocations.map((a) => `${a.size_code}: ${a.allocated}`).join(', ')}). Linked Stitcher holds re-evaluated.`
       );
-      await load();
+      await load({ fresh: true });
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'FIFO reconciliation failed');
+    } finally {
+      setSubmittingFifo(false);
     }
   };
 
   const issuePackerBalance = async (e: React.FormEvent) => {
     e.preventDefault();
-    const chosenLot = lots.find((l) => l.lot_id === issueForm.lot_id);
-    if (!chosenLot) return;
+    if (submittingIssue) return;
+    const chosenLot = openLots.find((l) => l.lot_id === issueForm.lot_id);
+    if (!chosenLot) {
+      notify('error', 'Select an active unlocked lot before issuing a packer balance.');
+      return;
+    }
+    if (!Number.isInteger(issueForm.qty) || issueForm.qty < 1) {
+      notify('error', 'Issue quantity must be at least 1 whole piece.');
+      return;
+    }
+    setSubmittingIssue(true);
     try {
       await apiRequest('/packer-balances', {
         method: 'POST',
+        headers: { 'Idempotency-Key': issueKeyRef.current },
         body: { ...issueForm, product_id: chosenLot.product_id, qty: Number(issueForm.qty) },
       });
+      issueKeyRef.current = createIdempotencyKey('ppb');
       notify('success', `Issued ${issueForm.qty} physical pcs to Packer and updated linked Stitcher hold.`);
-      await load();
+      await load({ fresh: true });
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Rejected');
+    } finally {
+      setSubmittingIssue(false);
     }
   };
 
@@ -231,9 +305,20 @@ export function PackerBalanceView() {
             Exclusively for Packing workers — enforced by PostgreSQL & server-side rules. Stitchers hold zero physical pieces.
           </p>
         </div>
-        <div className="text-right">
-          <p className="text-[11px] text-[#9aa5b4]">Total Outstanding With Packers</p>
-          <p className="text-xl font-semibold font-mono tabular-nums text-[#e6edf3]">{formatNumber(totalOutstanding)} pcs</p>
+        <div className="flex items-end gap-4">
+          <button
+            type="button"
+            onClick={() => void handleManualRefresh()}
+            disabled={refreshing}
+            className="h-9 px-3 text-xs bg-[#1b2029] hover:bg-[#222834] border border-[#262d38] rounded flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 text-[#9aa5b4] ${refreshing ? 'animate-spin' : ''}`} />
+            <span>Refresh</span>
+          </button>
+          <div className="text-right">
+            <p className="text-[11px] text-[#9aa5b4]">Total Outstanding With Packers</p>
+            <p className="text-xl font-semibold font-mono tabular-nums text-[#e6edf3]">{formatNumber(totalOutstanding)} pcs</p>
+          </div>
         </div>
       </div>
 
@@ -280,7 +365,18 @@ export function PackerBalanceView() {
                   </button>
                 )}
               </div>
-              <CalcNumberInput integerOnly min={1} value={fifoForm.qty} onChange={(v) => setFifoForm({ ...fifoForm, qty: v })} />
+              <CalcNumberInput
+                integerOnly
+                min={1}
+                max={fifoPackerOpenQty > 0 ? fifoPackerOpenQty : undefined}
+                value={fifoForm.qty}
+                onChange={(v) => setFifoForm({ ...fifoForm, qty: v })}
+              />
+              {fifoQtyInvalid && (
+                <p className="mt-1 text-[10px] font-mono text-amber-300">
+                  Max available: {formatNumber(fifoPackerOpenQty)} pcs
+                </p>
+              )}
             </div>
             <div>
               <label className={labelCls}>Notes</label>
@@ -289,10 +385,10 @@ export function PackerBalanceView() {
           </div>
           <button
             type="submit"
-            disabled={!packers.length || totalOutstanding === 0}
-            className="px-4 py-2 text-xs font-medium text-white bg-[#2563eb] hover:bg-[#1d4ed8] disabled:opacity-50 rounded"
+            disabled={submittingFifo || !packers.length || fifoPackerOpenQty === 0 || fifoQtyInvalid}
+            className="px-4 py-2 text-xs font-medium text-white bg-[#2563eb] hover:bg-[#1d4ed8] disabled:opacity-50 rounded whitespace-nowrap"
           >
-            Reconcile FIFO
+            {submittingFifo ? 'Reconciling...' : 'Reconcile FIFO'}
           </button>
         </form>
 
@@ -314,23 +410,27 @@ export function PackerBalanceView() {
               />
             </div>
             <div>
-              <label className={labelCls}>Lot</label>
+              <label className={labelCls}>Lot (Active Only)</label>
               <HybridSelect
                 value={issueForm.lot_id}
                 onChange={(val) => {
-                  const chosen = lots.find((l) => l.lot_id === val);
+                  const chosen = openLots.find((l) => l.lot_id === val);
                   const sz = Object.keys(chosen?.sizes ?? {})[0] || 'ALL';
                   setIssueForm({ ...issueForm, lot_id: val, size_code: sz });
                 }}
                 clearable={false}
-                options={lots.map((l) => ({ value: l.lot_id, label: l.product_name, code: l.lot_number }))}
+                placeholder="Select active lot..."
+                options={openLots.map((l) => ({ value: l.lot_id, label: l.product_name, code: l.lot_number }))}
               />
             </div>
             <div>
               <label className={labelCls}>Orig. Stitcher</label>
               <HybridSelect
                 value={issueForm.original_stitcher_id}
-                onChange={(val) => setIssueForm({ ...issueForm, original_stitcher_id: val })}
+                onChange={(val) => {
+                  userPinnedStitcherRef.current = true;
+                  setIssueForm({ ...issueForm, original_stitcher_id: val });
+                }}
                 hintText={lotStitcherHint}
                 options={stitchers.map((s) => ({ value: s.worker_id, label: s.name, code: s.code }))}
               />
@@ -356,13 +456,22 @@ export function PackerBalanceView() {
             <div className="flex items-end">
               <button
                 type="submit"
-                disabled={!packers.length || !lots.length}
-                className="w-full h-9 px-3 text-xs bg-[#1b2029] hover:bg-[#232935] border border-[#262d38] rounded"
+                disabled={submittingIssue || !packers.length || !openLots.length || !issueForm.lot_id || issueForm.qty < 1}
+                className="w-full h-9 px-3 text-xs bg-[#1b2029] hover:bg-[#232935] border border-[#262d38] disabled:opacity-50 rounded whitespace-nowrap"
               >
-                Issue Balance
+                {submittingIssue ? 'Issuing...' : 'Issue Balance'}
               </button>
             </div>
           </div>
+          {openLots.length === 0 && (
+            <p className="text-[11px] text-amber-300">
+              No active lots available.{' '}
+              <button type="button" onClick={() => navigateTo({ view: 'lots' })} className="underline text-[#93c5fd]">
+                Create a lot in Lot Manager
+              </button>
+              .
+            </p>
+          )}
         </form>
       </div>
 
@@ -457,7 +566,14 @@ export function PackerBalanceView() {
             {filteredBalances.length === 0 && (
               <tr>
                 <td colSpan={9} className="px-4 py-10 text-center text-[#9aa5b4]">
-                  No matching Packer piece balances found.
+                  No matching Packer piece balances found.{' '}
+                  <button
+                    type="button"
+                    onClick={() => navigateTo({ view: 'production', stage: 'PACKING' })}
+                    className="text-[#93c5fd] hover:underline"
+                  >
+                    Record Packing Inspection
+                  </button>
                 </td>
               </tr>
             )}
