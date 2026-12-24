@@ -1,0 +1,6 @@
+{
+  "name": "Nexus Factory ERP",
+  "description": "Multi-company manufacturing ERP with global identity authentication, automatic company admin assignment, isolated company databases, provisioning recovery, and secure backup and restore.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

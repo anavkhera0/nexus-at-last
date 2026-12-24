@@ -1,0 +1,424 @@
+import { after, before, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import type http from 'node:http';
+import type { DecodedIdToken } from 'firebase-admin/auth';
+import { inArray } from 'drizzle-orm';
+import { createNexusApp } from './index.ts';
+import { db, pool } from '../src/db/index.ts';
+import { companies, users } from '../src/db/schema.ts';
+
+describe('Nexus WLO PostgreSQL + Firebase Auth Integration Suite', () => {
+  let server: http.Server;
+  let baseUrl = '';
+  const uidA = `test_uid_a_${Date.now()}`;
+  const uidB = `test_uid_b_${Date.now()}`;
+  let companyAId = '';
+  let companyBId = '';
+
+  const createdIds: string[] = [];
+
+  async function api(path: string, opts: { token?: string; companyId?: string; method?: string; body?: unknown } = {}) {
+    const headers: Record<string, string> = {};
+    if (opts.token) headers.Authorization = `Bearer ${opts.token}`;
+    if (opts.companyId) headers['x-company-id'] = opts.companyId;
+    if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
+    const res = await fetch(`${baseUrl}/api/v1${path}`, {
+      method: opts.method || 'GET',
+      headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+    const bytes = Buffer.from(await res.arrayBuffer());
+    const text = bytes.toString('utf8');
+    let json: Record<string, unknown> = {};
+    try {
+      json = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      json = { raw: text };
+    }
+    return { status: res.status, json, text, bytes, headers: res.headers };
+  }
+
+  before(async () => {
+    const makeToken = (uid: string, name: string): DecodedIdToken => ({
+      uid,
+      email: `${uid}@test.local`,
+      name,
+      aud: 'test-project',
+      auth_time: Math.floor(Date.now() / 1000),
+      exp: Math.floor(Date.now() / 1000) + 3600,
+      iat: Math.floor(Date.now() / 1000),
+      iss: 'https://securetoken.google.com/test-project',
+      sub: uid,
+      firebase: { identities: {}, sign_in_provider: 'google.com' },
+    });
+
+    const ctx = createNexusApp({
+      skipInitialSeed: true,
+      verifyToken: async (token: string) => {
+        if (token === 'token_a') return makeToken(uidA, 'Test Admin A');
+        if (token === 'token_b') return makeToken(uidB, 'Test Admin B');
+        throw new Error('Invalid test token');
+      },
+    });
+    server = ctx.app.listen(0);
+    await new Promise<void>((resolve) => server.once('listening', resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') throw new Error('Failed to bind ephemeral port');
+    baseUrl = `http://127.0.0.1:${addr.port}`;
+  });
+
+  after(async () => {
+    try {
+      if (createdIds.length > 0) {
+        await db.delete(companies).where(inArray(companies.id, createdIds));
+      }
+      await db.delete(users).where(inArray(users.uid, [uidA, uidB]));
+    } finally {
+      server.close();
+      await pool.end();
+    }
+  });
+
+  it('rejects unauthenticated requests and enforces 404 ERP scope lock', async () => {
+    const unauth = await api('/dashboard');
+    assert.equal(unauth.status, 401);
+
+    for (const removed of ['/parties', '/customers', '/suppliers', '/raw-materials', '/invoices', '/journals', '/gst']) {
+      const r = await api(removed, { token: 'token_a' });
+      assert.equal(r.status, 404, `Expected 404 for out-of-scope route ${removed}`);
+      assert.equal(r.json.code, 'OUT_OF_SCOPE');
+    }
+  });
+
+  it('creates isolated multi-tenant companies and blocks cross-company access', async () => {
+    const ca = await api('/companies', {
+      token: 'token_a',
+      method: 'POST',
+      body: {
+        display_name: 'Test Textile A',
+        short_code: 'TTA',
+        lot_prefix: 'TTA',
+        cutter_range_mode: 'STRICT',
+        per_piece_hold_enabled: true,
+        per_lot_hold_enabled: true,
+        max_advance_recovery_pct: 50,
+      },
+    });
+    assert.equal(ca.status, 201);
+    companyAId = String(ca.json.company_id);
+    createdIds.push(companyAId);
+
+    const cb = await api('/companies', {
+      token: 'token_b',
+      method: 'POST',
+      body: { display_name: 'Test Textile B', short_code: 'TTB', lot_prefix: 'TTB' },
+    });
+    assert.equal(cb.status, 201);
+    companyBId = String(cb.json.company_id);
+    createdIds.push(companyBId);
+
+    const cross = await api('/lots', { token: 'token_b', companyId: companyAId });
+    assert.equal(cross.status, 403);
+    assert.equal(cross.json.code, 'FORBIDDEN_COMPANY');
+  });
+
+  it('enforces Group Inheritance (+₹12/doz Delta), Frozen Lot Snapshots, 3-Way Packing Split, Holds MAX invariant, Advance Cap & 6 Reports', async () => {
+    // 1. Create Size Group + Product Group (Kids Lower) with 4 stage rates
+    const sg = await api('/size-groups', {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { name: 'Kids Numerical', sizes: ['16', '18', '20'] },
+    });
+    assert.equal(sg.status, 201);
+    const sgId = String(sg.json.size_group_id);
+
+    const pg = await api('/product-groups', {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: {
+        code: 'KL',
+        name: 'Kids Lower',
+        default_size_group_id: sgId,
+        rates: [
+          { stage: 'CUTTING', rate_basis: 'PER_DOZEN', rate: 72, alteration_rate: 0 },
+          { stage: 'PRINTING', rate_basis: 'PER_DOZEN', rate: 60, alteration_rate: 0 },
+          { stage: 'STITCHING', rate_basis: 'PER_DOZEN', rate: 144, alteration_rate: 36 },
+          { stage: 'PACKING', rate_basis: 'PER_DOZEN', rate: 48, alteration_rate: 0 },
+        ],
+      },
+    });
+    assert.equal(pg.status, 201);
+    const pgId = String(pg.json.product_group_id);
+
+    // 2. Create Product B with GROUP_DELTA +₹12/doz on STITCHING (144 + 12 = 156/doz = ₹13/pc)
+    const prodB = await api('/products', {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: {
+        sku: 'KL-B-102',
+        name: 'Product B Zip Lower',
+        product_group_id: pgId,
+        size_mode: 'CUSTOM',
+        custom_sizes: ['16', '18', '20'],
+        rates: [
+          { stage: 'CUTTING', pricing_mode: 'INHERIT_GROUP', rate_basis: 'PER_DOZEN', rate: 72 },
+          { stage: 'PRINTING', pricing_mode: 'INHERIT_GROUP', rate_basis: 'PER_DOZEN', rate: 60 },
+          { stage: 'STITCHING', pricing_mode: 'GROUP_DELTA', delta_amount: 12, delta_basis: 'PER_DOZEN', rate_basis: 'PER_DOZEN', rate: 156, alteration_rate: 36 },
+          { stage: 'PACKING', pricing_mode: 'INHERIT_GROUP', rate_basis: 'PER_DOZEN', rate: 48 },
+        ],
+      },
+    });
+    assert.equal(prodB.status, 201);
+    const prodBId = String(prodB.json.product_id);
+    const effStitch = (prodB.json.product as { effective_rates: Record<string, { rate: number }> }).effective_rates.STITCHING;
+    assert.equal(effStitch.rate, 156);
+
+    // 3. Create Cutter (range 1-100), Stitcher, Packer
+    const cutW = await api('/workers', {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { code: 'C01', name: 'Cutter 1', primary_category: 'CUTTER', eligible_stages: ['CUTTING'], cutter_lot_range_start: 1, cutter_lot_range_end: 100 },
+    });
+    const stcW = await api('/workers', {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { code: 'S01', name: 'Stitcher 1', primary_category: 'STITCHER', eligible_stages: ['STITCHING'] },
+    });
+    const pckW = await api('/workers', {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { code: 'P01', name: 'Packer 1', primary_category: 'PACKER', eligible_stages: ['PACKING'] },
+    });
+    const cutId = String(cutW.json.worker_id);
+    const stcId = String(stcW.json.worker_id);
+    const pckId = String(pckW.json.worker_id);
+
+    // Reject Lot outside strict cutter range
+    const badRange = await api('/lots', {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { product_id: prodBId, cutter_id: cutId, lot_number: 'TTA-150', sizes: { '16': 120 } },
+    });
+    assert.equal(badRange.status, 422);
+    assert.equal(badRange.json.code, 'CUTTER_RANGE_VIOLATION');
+
+    // Create valid Lot TTA-010 (120 pcs = 10 doz)
+    const lotRes = await api('/lots', {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { product_id: prodBId, cutter_id: cutId, lot_number: 'TTA-010', sizes: { '16': 60, '18': 60 } },
+    });
+    assert.equal(lotRes.status, 201);
+    const lotId = String(lotRes.json.lot_id);
+
+    // 4. Update Group STITCHING baseline AFTER lot creation -> existing Lot MUST stay frozen at ₹156/doz!
+    const updGrp = await api(`/product-groups/${pgId}/rates`, {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { rates: [{ stage: 'STITCHING', rate_basis: 'PER_DOZEN', rate: 180, alteration_rate: 36 }] },
+    });
+    assert.equal(updGrp.status, 200);
+
+    // Record Cutting, Printing (wait skip/assign stitching?), first record STITCHING (120 pcs @ ₹156/doz frozen = ₹1560)
+    const stcEntry = await api(`/lots/${lotId}/stage-work`, {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { stage: 'STITCHING', worker_id: stcId, eligible_qty: 120 },
+    });
+    assert.equal(stcEntry.status, 201);
+    assert.equal(stcEntry.json.gross_amount, 1560); // NOT 1920! Frozen snapshot worked!
+
+    // Stage overrun rejected
+    const overrun = await api(`/lots/${lotId}/stage-work`, {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { stage: 'CUTTING', worker_id: cutId, eligible_qty: 121 },
+    });
+    assert.equal(overrun.status, 422);
+    assert.equal(overrun.json.code, 'STAGE_QTY_EXCEEDED');
+
+    await api(`/lots/${lotId}/stage-work`, {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { stage: 'CUTTING', worker_id: cutId, eligible_qty: 120 },
+    });
+
+    // Reject non-PACKER holding packer balance
+    const nonPackerBal = await api('/packer-balances', {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { packer_id: stcId, lot_id: lotId, product_id: prodBId, qty: 5 },
+    });
+    assert.equal(nonPackerBal.status, 422);
+    assert.equal(nonPackerBal.json.code, 'PACKER_ONLY');
+
+    // Reject invalid 3-way packing split (90 + 12 + 5 != 100)
+    const badPack = await api(`/lots/${lotId}/packing-inspection`, {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { worker_id: pckId, assigned_qty: 100, accepted_qty: 90, alteration_qty: 12, defective_qty: 5 },
+    });
+    assert.equal(badPack.status, 422);
+    assert.equal(badPack.json.code, 'INVALID_PACKING_SPLIT');
+
+    // Valid 3-way packing split: 100 input = 80 accepted + 12 alteration + 8 defective
+    const goodPack = await api(`/lots/${lotId}/packing-inspection`, {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: {
+        worker_id: pckId,
+        original_stitcher_id: stcId,
+        assigned_qty: 100,
+        accepted_qty: 80,
+        alteration_qty: 12,
+        defective_qty: 8,
+        alteration_reason: 'Collar uneven',
+        defect_reason: 'Cut damage',
+      },
+    });
+    assert.equal(goodPack.status, 201);
+
+    // Check Stitcher hold: perPiece = 12 * 156/12 = ₹156, perLot = ₹1560 => MAX(156, 1560) = ₹1560 (NEVER 1716)
+    const stcLedger1 = await api(`/workers/${stcId}/ledger`, { token: 'token_a', companyId: companyAId });
+    assert.equal((stcLedger1.json.worker as { total_held: number }).total_held, 1560);
+
+    // Reject non-STITCHING worker on Alteration assign
+    const altsRes = await api('/alterations', { token: 'token_a', companyId: companyAId });
+    const altId = String((altsRes.json.alterations as Array<{ alteration_id: string }>)[0].alteration_id);
+    const badAltAssign = await api(`/alterations/${altId}/assign`, {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { alteration_worker_id: pckId },
+    });
+    assert.equal(badAltAssign.status, 422);
+    assert.equal(badAltAssign.json.code, 'STITCHING_WORKER_REQUIRED');
+
+    // Assign stitcher and partial return (7 then 5)
+    await api(`/alterations/${altId}/assign`, {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { alteration_worker_id: stcId },
+    });
+    const ret1 = await api(`/alterations/${altId}/return`, {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { return_qty: 7 },
+    });
+    assert.equal(ret1.status, 200);
+    assert.equal(ret1.json.status, 'PARTIALLY_RETURNED');
+    await api(`/alterations/${altId}/return`, {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { return_qty: 5 },
+    });
+
+    // Record remaining PRINTING stage & Lot completion blocked until FIFO reconciliation completes
+    const blockedComplete = await api(`/lots/${lotId}/complete`, { token: 'token_a', companyId: companyAId, method: 'POST' });
+    assert.equal(blockedComplete.status, 422);
+
+    // Reconcile packer FIFO 12 pcs
+    const fifo = await api('/packer-balances/reconcile-fifo', {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { packer_id: pckId, qty: 12 },
+    });
+    assert.equal(fifo.status, 200);
+    assert.equal(fifo.json.reconciled, 12);
+
+    // Now lot can complete once PRINTING stage exists -> assign PRINTING on a PRINTING-eligible worker
+    const prtW = await api('/workers', {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { code: 'PR01', name: 'Printer 1', primary_category: 'PRINTING_WORKER', eligible_stages: ['PRINTING'] },
+    });
+    await api(`/lots/${lotId}/stage-work`, {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { stage: 'PRINTING', worker_id: prtW.json.worker_id, eligible_qty: 120 },
+    });
+
+    const completeOk = await api(`/lots/${lotId}/complete`, { token: 'token_a', companyId: companyAId, method: 'POST' });
+    assert.equal(completeOk.status, 200);
+
+    // After FIFO reconciled AND Lot completed, Stitcher hold must drop to 0 and payable > 0!
+    const stcLedger2 = await api(`/workers/${stcId}/ledger`, { token: 'token_a', companyId: companyAId });
+    const stcWorkerSummary = stcLedger2.json.worker as { total_held: number; total_payable: number };
+    assert.equal(stcWorkerSummary.total_held, 0);
+    assert.ok(stcWorkerSummary.total_payable > 1500);
+
+    // Advance & Recovery Cap test
+    await api('/advances', {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { worker_id: stcId, amount: 1000, payment_mode: 'Cash' },
+    });
+    const capBlocked = await api('/payments', {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { worker_id: stcId, amount: 200, advance_recovery: 800, payment_mode: 'Cash' },
+    });
+    assert.equal(capBlocked.status, 422);
+    assert.equal(capBlocked.json.code, 'ADVANCE_RECOVERY_CAP_EXCEEDED');
+
+    const payOk = await api('/payments', {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { worker_id: stcId, amount: 200, advance_recovery: 800, allow_recovery_override: true, payment_mode: 'Cash' },
+    });
+    assert.equal(payOk.status, 201);
+    assert.equal(payOk.json.settled, 1000);
+
+    // Verify all 6 Reports + Summary + CSV UTF-8 BOM + Backup Export/Restore
+    const summary = await api('/reports/summary', { token: 'token_a', companyId: companyAId });
+    assert.equal(summary.status, 200);
+    assert.equal((summary.json.reconciliation as { ledger_equation_balanced: boolean }).ledger_equation_balanced, true);
+
+    for (const rType of ['lot-wip', 'packing-quality', 'worker-statement', 'labour-variance', 'holds', 'advances']) {
+      const rJson = await api(`/reports/${rType}`, { token: 'token_a', companyId: companyAId });
+      assert.equal(rJson.status, 200, `Report ${rType} failed`);
+      const rCsv = await api(`/reports/${rType}?format=csv`, { token: 'token_a', companyId: companyAId });
+      assert.equal(rCsv.status, 200, `CSV ${rType} failed`);
+      assert.ok(
+        rCsv.bytes[0] === 0xef && rCsv.bytes[1] === 0xbb && rCsv.bytes[2] === 0xbf,
+        `CSV ${rType} missing raw UTF-8 BOM bytes`
+      );
+    }
+
+    const bakExport = await api('/backup/export', { token: 'token_a', companyId: companyAId });
+    assert.equal(bakExport.status, 200);
+    assert.equal(bakExport.json.schema_version, 'nexus_wlo_pg_v2');
+    const bakRestore = await api('/backup/restore', {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: bakExport.json,
+    });
+    assert.equal(bakRestore.status, 200);
+    assert.equal(bakRestore.json.restored, true);
+  });
+});

@@ -1,0 +1,262 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, Plus, Search, X } from 'lucide-react';
+
+export interface HybridSelectOption {
+  value: string;
+  label: string;
+  code?: string;
+  meta?: string;
+  disabled?: boolean;
+}
+
+interface HybridSelectProps {
+  id?: string;
+  value: string;
+  onChange: (value: string) => void;
+  options: HybridSelectOption[];
+  placeholder?: string;
+  searchPlaceholder?: string;
+  recentKey?: string;
+  clearable?: boolean;
+  disabled?: boolean;
+  onCreateNew?: () => void;
+  createLabel?: string;
+  emptyText?: string;
+  className?: string;
+}
+
+export function HybridSelect({
+  id,
+  value,
+  onChange,
+  options,
+  placeholder = 'Select option...',
+  searchPlaceholder = 'Type name or code to filter...',
+  recentKey,
+  clearable = true,
+  disabled = false,
+  onCreateNew,
+  createLabel = '+ Create New',
+  emptyText = 'No matching items',
+  className = '',
+}: HybridSelectProps) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const [highlightIdx, setHighlightIdx] = useState(0);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const selected = useMemo(() => options.find((o) => o.value === value) ?? null, [options, value]);
+
+  const recentIds = useMemo<string[]>(() => {
+    if (!recentKey || typeof localStorage === 'undefined') return [];
+    try {
+      const raw = localStorage.getItem(`nexus_recent_${recentKey}`);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.map(String) : [];
+    } catch {
+      return [];
+    }
+  }, [recentKey, open]);
+
+  const recordRecent = (val: string) => {
+    if (!recentKey || !val || typeof localStorage === 'undefined') return;
+    try {
+      const next = [val, ...recentIds.filter((r) => r !== val)].slice(0, 4);
+      localStorage.setItem(`nexus_recent_${recentKey}`, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  };
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const list = !q
+      ? options
+      : options.filter((o) => {
+          const hay = `${o.label} ${o.code ?? ''} ${o.meta ?? ''}`.toLowerCase();
+          return hay.includes(q);
+        });
+    if (q || recentIds.length === 0) return list;
+    const recentSet = new Set(recentIds);
+    const recents = recentIds
+      .map((rid) => list.find((o) => o.value === rid))
+      .filter((x): x is HybridSelectOption => Boolean(x));
+    const rest = list.filter((o) => !recentSet.has(o.value));
+    return [...recents, ...rest];
+  }, [options, query, recentIds]);
+
+  useEffect(() => {
+    if (!open) return;
+    setHighlightIdx(0);
+    window.setTimeout(() => searchInputRef.current?.focus(), 10);
+  }, [open]);
+
+  useEffect(() => {
+    const onOutside = (e: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onOutside);
+    return () => document.removeEventListener('mousedown', onOutside);
+  }, []);
+
+  const choose = (opt: HybridSelectOption) => {
+    if (opt.disabled) return;
+    onChange(opt.value);
+    recordRecent(opt.value);
+    setOpen(false);
+    setQuery('');
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (!open) {
+      if (e.key === 'Enter' || e.key === 'ArrowDown' || e.key === ' ') {
+        e.preventDefault();
+        if (!disabled) setOpen(true);
+      }
+      return;
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      setOpen(false);
+      return;
+    }
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setHighlightIdx((i) => Math.min(Math.max(0, filtered.length - 1), i + 1));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setHighlightIdx((i) => Math.max(0, i - 1));
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const target = filtered[highlightIdx];
+      if (target) choose(target);
+    }
+  };
+
+  return (
+    <div ref={containerRef} className={`relative ${className}`} onKeyDown={handleKeyDown}>
+      <div className="flex items-center">
+        <button
+          id={id}
+          type="button"
+          disabled={disabled}
+          onClick={() => !disabled && setOpen((o) => !o)}
+          aria-expanded={open}
+          aria-haspopup="listbox"
+          className={`w-full h-9 px-3 bg-[#0e1116] border border-[#262d38] rounded text-xs text-left flex items-center justify-between gap-2 focus:outline-none focus:border-[#3b82f6] disabled:opacity-50 transition-colors`}
+        >
+          <span className="min-w-0 flex-1 truncate flex items-center gap-2">
+            {selected ? (
+              <>
+                {selected.code && <span className="font-mono text-[#93c5fd] shrink-0">{selected.code}</span>}
+                <span className="text-[#e6edf3] truncate">{selected.label}</span>
+                {selected.meta && <span className="text-[11px] text-[#9aa5b4] truncate hidden sm:inline">· {selected.meta}</span>}
+              </>
+            ) : (
+              <span className="text-[#6b7685] truncate">{placeholder}</span>
+            )}
+          </span>
+          <span className="flex items-center gap-1 shrink-0">
+            {clearable && selected && !disabled && (
+              <span
+                role="button"
+                tabIndex={-1}
+                aria-label="Clear selection"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onChange('');
+                  setQuery('');
+                }}
+                className="p-0.5 text-[#9aa5b4] hover:text-[#e6edf3] rounded"
+              >
+                <X className="w-3 h-3" />
+              </span>
+            )}
+            <ChevronDown className="w-3.5 h-3.5 text-[#9aa5b4]" />
+          </span>
+        </button>
+      </div>
+
+      {open && (
+        <div className="absolute left-0 right-0 mt-1 bg-[#151921] border border-[#262d38] rounded-md shadow-2xl z-50 overflow-hidden">
+          <div className="p-2 border-b border-[#262d38] flex items-center gap-2 bg-[#12161d]">
+            <Search className="w-3.5 h-3.5 text-[#6b7685] shrink-0" />
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={query}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setHighlightIdx(0);
+              }}
+              placeholder={searchPlaceholder}
+              className="w-full bg-transparent text-xs text-[#e6edf3] placeholder-[#6b7685] focus:outline-none"
+            />
+            {query && (
+              <button
+                type="button"
+                onClick={() => setQuery('')}
+                className="text-[#9aa5b4] hover:text-[#e6edf3]"
+                aria-label="Clear filter"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+
+          <div role="listbox" className="max-h-56 overflow-y-auto divide-y divide-[#262d38]/50">
+            {filtered.length === 0 ? (
+              <div className="px-3 py-4 text-center text-xs text-[#9aa5b4]">{emptyText}</div>
+            ) : (
+              filtered.map((opt, idx) => {
+                const isRecent = !query.trim() && recentIds.includes(opt.value);
+                const isSelected = opt.value === value;
+                const isHi = idx === highlightIdx;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    disabled={opt.disabled}
+                    onMouseEnter={() => setHighlightIdx(idx)}
+                    onClick={() => choose(opt)}
+                    className={`w-full px-3 py-2 text-left text-xs flex items-center justify-between gap-2 transition-colors disabled:opacity-40 ${
+                      isHi ? 'bg-[#1b2029]' : ''
+                    } ${isSelected ? 'text-[#93c5fd] font-medium' : 'text-[#e6edf3]'}`}
+                  >
+                    <span className="min-w-0 truncate flex items-center gap-2">
+                      {opt.code && <span className="font-mono text-[11px] text-[#9aa5b4] shrink-0">{opt.code}</span>}
+                      <span className="truncate">{opt.label}</span>
+                    </span>
+                    <span className="flex items-center gap-2 shrink-0 text-[11px] text-[#9aa5b4]">
+                      {isRecent && <span className="font-mono text-[10px] text-[#3b82f6]">RECENT</span>}
+                      {opt.meta && <span className="truncate max-w-[140px]">{opt.meta}</span>}
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+
+          {onCreateNew && (
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                onCreateNew();
+              }}
+              className="w-full px-3 py-2 border-t border-[#262d38] bg-[#12161d] hover:bg-[#1b2029] text-xs font-medium text-[#93c5fd] flex items-center gap-1.5"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>{createLabel}</span>
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
