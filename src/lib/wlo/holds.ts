@@ -231,6 +231,118 @@ export function computeHoldBreakdown(params: {
   };
 }
 
+export interface LotWorkerHoldEntryInput {
+  id: string;
+  netDec: Decimal;
+  paidDec: Decimal;
+  unpaidDec: Decimal;
+  perPieceDec: Decimal;
+  perLotDec: Decimal;
+  heldDec: Decimal;
+}
+
+export interface ReconciledLotHoldResult {
+  totalUnpaid: Decimal;
+  totalPerPiece: Decimal;
+  totalPerLot: Decimal;
+  sumEntryHeld: Decimal;
+  lotEffectiveHeld: Decimal;
+  adjustedEntries: Array<{
+    id: string;
+    nextHeld: Decimal;
+    nextPayable: Decimal;
+    nextStatus: 'ON_HOLD' | 'PAYABLE' | 'PARTIALLY_PAID' | 'PAID';
+  }>;
+}
+
+/**
+ * Enforces the non-double-counting hold invariant at the (lot, worker) aggregate level:
+ *   lotEffectiveHeld = MIN(totalUnpaid, MAX(totalPerPiece, totalPerLot))
+ * When the sum of per-entry holds exceeds lotEffectiveHeld (e.g., one entry holds per-piece
+ * and another holds per-lot), caps worker_lot_holds.heldAmount and reconciles per-entry
+ * heldAmount/payableAmount proportionally with last-entry remainder so drift is exactly 0.00.
+ */
+export function reconcileLotWorkerHoldEntries(entries: LotWorkerHoldEntryInput[]): ReconciledLotHoldResult {
+  const totalUnpaid = entries
+    .reduce((acc, e) => acc.plus(e.unpaidDec), new Decimal(0))
+    .toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  const totalPerPiece = entries
+    .reduce((acc, e) => acc.plus(e.perPieceDec), new Decimal(0))
+    .toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  const totalPerLot = entries
+    .reduce((acc, e) => acc.plus(e.perLotDec), new Decimal(0))
+    .toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  const sumEntryHeld = entries
+    .reduce((acc, e) => acc.plus(e.heldDec), new Decimal(0))
+    .toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+
+  const lotEffectiveHeld = Decimal.min(totalUnpaid, Decimal.max(totalPerPiece, totalPerLot)).toDecimalPlaces(
+    2,
+    Decimal.ROUND_HALF_UP
+  );
+
+  const adjustedEntries: ReconciledLotHoldResult['adjustedEntries'] = [];
+  if (sumEntryHeld.gt(lotEffectiveHeld) && sumEntryHeld.gt(0)) {
+    const positiveEntries = entries.filter((e) => e.heldDec.gt(0));
+    let remainingHeld = lotEffectiveHeld;
+
+    for (let i = 0; i < positiveEntries.length; i++) {
+      const e = positiveEntries[i];
+      const isLast = i === positiveEntries.length - 1;
+      let nextHeld = isLast
+        ? Decimal.max(0, remainingHeld)
+        : lotEffectiveHeld.mul(e.heldDec).div(sumEntryHeld).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+
+      // Never hold more than this entry's own unpaid eligible amount
+      nextHeld = Decimal.min(e.unpaidDec, Decimal.max(0, nextHeld)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      remainingHeld = remainingHeld.minus(nextHeld).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+
+      const nextPayable = Decimal.max(0, e.unpaidDec.minus(nextHeld)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      const nextStatus: 'ON_HOLD' | 'PAYABLE' | 'PARTIALLY_PAID' | 'PAID' =
+        e.paidDec.gt(0) && nextPayable.lte(0) && nextHeld.lte(0)
+          ? 'PAID'
+          : e.paidDec.gt(0)
+            ? 'PARTIALLY_PAID'
+            : nextHeld.gt(0) && nextPayable.lte(0)
+              ? 'ON_HOLD'
+              : 'PAYABLE';
+
+      adjustedEntries.push({ id: e.id, nextHeld, nextPayable, nextStatus });
+    }
+
+    // If per-entry unpaid caps left any residual remainingHeld > 0, distribute to other entries with spare unpaid capacity
+    if (remainingHeld.gt(0)) {
+      for (const adj of adjustedEntries) {
+        if (remainingHeld.lte(0)) break;
+        const src = positiveEntries.find((e) => e.id === adj.id)!;
+        const room = Decimal.max(0, src.unpaidDec.minus(adj.nextHeld));
+        if (room.lte(0)) continue;
+        const add = Decimal.min(room, remainingHeld).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        adj.nextHeld = adj.nextHeld.plus(add).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        adj.nextPayable = Decimal.max(0, src.unpaidDec.minus(adj.nextHeld)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        adj.nextStatus =
+          src.paidDec.gt(0) && adj.nextPayable.lte(0) && adj.nextHeld.lte(0)
+            ? 'PAID'
+            : src.paidDec.gt(0)
+              ? 'PARTIALLY_PAID'
+              : adj.nextHeld.gt(0) && adj.nextPayable.lte(0)
+                ? 'ON_HOLD'
+                : 'PAYABLE';
+        remainingHeld = remainingHeld.minus(add).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      }
+    }
+  }
+
+  return {
+    totalUnpaid,
+    totalPerPiece,
+    totalPerLot,
+    sumEntryHeld,
+    lotEffectiveHeld,
+    adjustedEntries,
+  };
+}
+
 export async function recalculateWorkerHolds(
   tx: DbTx,
   companyId: string,
@@ -323,9 +435,11 @@ export async function recalculateWorkerHolds(
         originalQty: number;
         unresolvedQty: number;
         grossDec: Decimal;
+        unpaidEligibleDec: Decimal;
         perPieceHeldDec: Decimal;
         perLotHeldDec: Decimal;
         heldDec: Decimal;
+        entries: LotWorkerHoldEntryInput[];
         perPieceReasons: Set<string>;
         perLotReasons: Set<string>;
         scopes: Set<string>;
@@ -403,6 +517,8 @@ export async function recalculateWorkerHolds(
       });
 
       const paidDec = dec(entry.paidAmount);
+      const netDec = dec(entry.netAmount);
+      const unpaidDec = Decimal.max(0, netDec.minus(paidDec)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
       const nextStatus =
         paidDec.gt(0) && breakdown.payable_amount === 0 && breakdown.held_amount === 0
           ? 'PAID'
@@ -432,9 +548,11 @@ export async function recalculateWorkerHolds(
         originalQty: 0,
         unresolvedQty: 0,
         grossDec: new Decimal(0),
+        unpaidEligibleDec: new Decimal(0),
         perPieceHeldDec: new Decimal(0),
         perLotHeldDec: new Decimal(0),
         heldDec: new Decimal(0),
+        entries: [],
         perPieceReasons: new Set<string>(),
         perLotReasons: new Set<string>(),
         scopes: new Set<string>(),
@@ -444,9 +562,19 @@ export async function recalculateWorkerHolds(
       agg.originalQty += entry.qty;
       agg.unresolvedQty += unresolvedQty;
       agg.grossDec = agg.grossDec.plus(dec(entry.grossAmount));
+      agg.unpaidEligibleDec = agg.unpaidEligibleDec.plus(unpaidDec);
       agg.perPieceHeldDec = agg.perPieceHeldDec.plus(breakdown.per_piece_held_amount);
       agg.perLotHeldDec = agg.perLotHeldDec.plus(breakdown.per_lot_held_amount);
       agg.heldDec = agg.heldDec.plus(breakdown.held_amount);
+      agg.entries.push({
+        id: entry.id,
+        netDec,
+        paidDec,
+        unpaidDec,
+        perPieceDec: dec(breakdown.per_piece_held_amount),
+        perLotDec: dec(breakdown.per_lot_held_amount),
+        heldDec: dec(breakdown.held_amount),
+      });
       if (breakdown.per_piece_reason) agg.perPieceReasons.add(breakdown.per_piece_reason);
       if (breakdown.per_lot_reason) agg.perLotReasons.add(breakdown.per_lot_reason);
       agg.scopes.add(policy.matched_scope);
@@ -456,12 +584,28 @@ export async function recalculateWorkerHolds(
       updatedCount++;
     }
 
-    // Sync worker_lot_holds table for each worker in this lot
+    // Sync worker_lot_holds table for each worker in this lot using aggregate MAX invariant
     for (const [workerId, agg] of workerHoldAgg.entries()) {
       const existing = existingHoldByWorker.get(workerId);
       if (existing?.manualOverride) continue;
 
-      if (agg.heldDec.gt(0)) {
+      const reconciled = reconcileLotWorkerHoldEntries(agg.entries);
+      const lotEffectiveHeld = reconciled.lotEffectiveHeld;
+
+      // Proportionally reconcile per-entry heldAmount & payableAmount if sum of per-entry holds exceeds lotEffectiveHeld
+      for (const adj of reconciled.adjustedEntries) {
+        await tx
+          .update(workerEarningsLedger)
+          .set({
+            heldAmount: str2(adj.nextHeld),
+            payableAmount: str2(adj.nextPayable),
+            status: adj.nextStatus,
+            updatedAt: new Date(),
+          })
+          .where(eq(workerEarningsLedger.id, adj.id));
+      }
+
+      if (lotEffectiveHeld.gt(0)) {
         const values = {
           companyId,
           lotId: lot.id,
@@ -471,9 +615,9 @@ export async function recalculateWorkerHolds(
           originalQty: agg.originalQty,
           unresolvedQty: agg.unresolvedQty,
           grossAmount: str2(agg.grossDec),
-          perPieceHoldAmount: str2(agg.perPieceHeldDec),
-          perLotHoldAmount: str2(agg.perLotHeldDec),
-          heldAmount: str2(agg.heldDec),
+          perPieceHoldAmount: str2(reconciled.totalPerPiece),
+          perLotHoldAmount: str2(reconciled.totalPerLot),
+          heldAmount: str2(lotEffectiveHeld),
           perPieceReason: Array.from(agg.perPieceReasons).join('; '),
           perLotReason: Array.from(agg.perLotReasons).join('; '),
           appliedScope: Array.from(agg.scopes)[0] || 'Company Default',

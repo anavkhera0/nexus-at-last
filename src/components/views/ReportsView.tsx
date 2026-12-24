@@ -970,6 +970,7 @@ export function ReportsView() {
         title={`Worker Wage Statement & Pay Slip — ${paySlipWorker?.worker_name ?? ''}`}
         subtitle={`${company?.company_name ?? ''} · Code: ${paySlipWorker?.worker_code ?? ''}`}
         maxWidth="max-w-3xl"
+        printFriendly
       >
         {paySlipWorker && (
           <div className="space-y-4 text-xs print-surface">
@@ -1040,6 +1041,7 @@ export function ReportsView() {
         title="Bulk Payroll Payout Register"
         subtitle={`${company?.company_name ?? ''} · Worker Signature & Settlement Sheet`}
         maxWidth="max-w-4xl"
+        printFriendly
       >
         <div className="space-y-3 text-xs print-surface">
           <div className="flex justify-end no-print">

@@ -8,7 +8,8 @@ import {
   resolveEffectiveStageRate,
   resolveRateFromLotSnapshot,
 } from './rates.ts';
-import { computeHoldBreakdown, resolveEffectiveHoldPolicy } from './holds.ts';
+import Decimal from 'decimal.js';
+import { computeHoldBreakdown, reconcileLotWorkerHoldEntries, resolveEffectiveHoldPolicy } from './holds.ts';
 import { SettlementValidationError, planWorkerPaymentSettlement } from './settlement.ts';
 import { toUtf8BomCsv } from './reports.ts';
 
@@ -181,6 +182,43 @@ describe('WLO Independent Financial Hold Math & Policy Precedence', () => {
     assert.equal(afterComplete.per_lot_held_amount, 0);
     assert.equal(afterComplete.held_amount, 540);
     assert.equal(afterComplete.payable_amount, 1260);
+  });
+
+  it('reconciles multi-entry worker/lot holds to MIN(totalUnpaid, MAX(totalPerPiece, totalPerLot)) with 0.00 drift', () => {
+    // Entry 1: net=1000, paid=0, perPiece=500, perLot=0, entryHeld=500
+    // Entry 2: net=800, paid=0, perPiece=0, perLot=800, entryHeld=800
+    // Naive sum = 1300; invariant MAX(500, 800) = 800 capped at totalUnpaid (1800)
+    const entries = [
+      {
+        id: 'wel_1',
+        netDec: new Decimal('1000.00'),
+        paidDec: new Decimal('0.00'),
+        unpaidDec: new Decimal('1000.00'),
+        perPieceDec: new Decimal('500.00'),
+        perLotDec: new Decimal('0.00'),
+        heldDec: new Decimal('500.00'),
+      },
+      {
+        id: 'wel_2',
+        netDec: new Decimal('800.00'),
+        paidDec: new Decimal('0.00'),
+        unpaidDec: new Decimal('800.00'),
+        perPieceDec: new Decimal('0.00'),
+        perLotDec: new Decimal('800.00'),
+        heldDec: new Decimal('800.00'),
+      },
+    ];
+    const res = reconcileLotWorkerHoldEntries(entries);
+    assert.equal(res.lotEffectiveHeld.toNumber(), 800);
+    assert.equal(res.sumEntryHeld.toNumber(), 1300);
+    assert.equal(res.adjustedEntries.length, 2);
+
+    const sumNextHeld = res.adjustedEntries.reduce((acc, e) => acc.plus(e.nextHeld), new Decimal(0));
+    assert.equal(sumNextHeld.toFixed(2), '800.00');
+    for (const adj of res.adjustedEntries) {
+      const src = entries.find((e) => e.id === adj.id)!;
+      assert.equal(adj.nextHeld.plus(adj.nextPayable).plus(src.paidDec).toFixed(2), src.netDec.toFixed(2));
+    }
   });
 });
 

@@ -2,16 +2,29 @@ import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import type http from 'node:http';
 import type { DecodedIdToken } from 'firebase-admin/auth';
-import { inArray } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import { createNexusApp } from './index.ts';
 import { db, pool } from '../src/db/index.ts';
-import { companies, users } from '../src/db/schema.ts';
+import {
+  companies,
+  companyAuditLogs,
+  companyMemberships,
+  lots,
+  products,
+  users,
+  workerEarningsLedger,
+  workerLotHolds,
+  workers,
+} from '../src/db/schema.ts';
+import { recalculateWorkerHolds } from '../src/lib/wlo/holds.ts';
+import Decimal from 'decimal.js';
 
 describe('Nexus WLO PostgreSQL + Firebase Auth Integration Suite', () => {
   let server: http.Server;
   let baseUrl = '';
   const uidA = `test_uid_a_${Date.now()}`;
   const uidB = `test_uid_b_${Date.now()}`;
+  const uidStaff = `test_uid_staff_${Date.now()}`;
   let companyAId = '';
   let companyBId = '';
 
@@ -57,6 +70,7 @@ describe('Nexus WLO PostgreSQL + Firebase Auth Integration Suite', () => {
       verifyToken: async (token: string) => {
         if (token === 'token_a') return makeToken(uidA, 'Test Admin A');
         if (token === 'token_b') return makeToken(uidB, 'Test Admin B');
+        if (token === 'token_staff') return makeToken(uidStaff, 'Test Staff A');
         throw new Error('Invalid test token');
       },
     });
@@ -72,7 +86,7 @@ describe('Nexus WLO PostgreSQL + Firebase Auth Integration Suite', () => {
       if (createdIds.length > 0) {
         await db.delete(companies).where(inArray(companies.id, createdIds));
       }
-      await db.delete(users).where(inArray(users.uid, [uidA, uidB]));
+      await db.delete(users).where(inArray(users.uid, [uidA, uidB, uidStaff]));
     } finally {
       server.close();
       await pool.end();
@@ -420,5 +434,140 @@ describe('Nexus WLO PostgreSQL + Firebase Auth Integration Suite', () => {
     });
     assert.equal(bakRestore.status, 200);
     assert.equal(bakRestore.json.restored, true);
+
+    // FIX 1: Non-supervisor STAFF gets 403 RECOVERY_OVERRIDE_FORBIDDEN; Owner override logs audit entry
+    const meStaff = await api('/session', { token: 'token_staff' });
+    assert.equal(meStaff.status, 200);
+    const [staffDbUser] = await db.select().from(users).where(eq(users.uid, uidStaff));
+    assert.ok(staffDbUser);
+    await db.insert(companyMemberships).values({
+      id: `mem_staff_${Date.now()}`,
+      userId: staffDbUser.id,
+      companyId: companyAId,
+      role: 'STAFF',
+      status: 'ACTIVE',
+      permissions: {
+        managePayments: true,
+        manualReleaseHolds: false,
+        overrideAdvanceRecoveryCap: false,
+      },
+    });
+    const staffDenied = await api('/payments/settle', {
+      token: 'token_staff',
+      companyId: companyAId,
+      method: 'POST',
+      body: { worker_id: stcId, amount: 50, advance_recovery: 50, allow_recovery_override: true, payment_mode: 'Cash' },
+    });
+    assert.equal(staffDenied.status, 403);
+    assert.equal(staffDenied.json.code, 'RECOVERY_OVERRIDE_FORBIDDEN');
+
+    const [ownerDbUser] = await db.select().from(users).where(eq(users.uid, uidA));
+    const overrideLogs = await db
+      .select()
+      .from(companyAuditLogs)
+      .where(and(eq(companyAuditLogs.companyId, companyAId), eq(companyAuditLogs.action, 'PAYMENT_RECOVERY_OVERRIDE')));
+    assert.ok(overrideLogs.length >= 1, 'Expected PAYMENT_RECOVERY_OVERRIDE audit log entry');
+    assert.equal(overrideLogs[0].details.override_used, true);
+    assert.equal(overrideLogs[0].details.override_by_user_id, ownerDbUser.id);
+
+    // FIX 4: Multi-entry hold reconciliation tie-out on live DB
+    const holdLotRes = await api('/lots', {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { product_id: prodBId, cutter_id: cutId, lot_number: 'TTA-020', sizes: { '16': 120 } },
+    });
+    assert.equal(holdLotRes.status, 201);
+    const holdLotId = String(holdLotRes.json.lot_id);
+
+    // Two stitching ledger entries on the same lot & worker (one small, one large)
+    await api(`/lots/${holdLotId}/stage-work`, {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { stage: 'STITCHING', worker_id: stcId, eligible_qty: 60 },
+    });
+    await api(`/lots/${holdLotId}/stage-work`, {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { stage: 'STITCHING', worker_id: stcId, eligible_qty: 60 },
+    });
+    await api(`/lots/${holdLotId}/packing-inspection`, {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: {
+        worker_id: pckId,
+        original_stitcher_id: stcId,
+        assigned_qty: 60,
+        accepted_qty: 40,
+        alteration_qty: 20,
+        defective_qty: 0,
+      },
+    });
+    await db.transaction(async (tx) => {
+      await recalculateWorkerHolds(tx, companyAId, holdLotId);
+    });
+    const [lotHoldRow] = await db
+      .select()
+      .from(workerLotHolds)
+      .where(and(eq(workerLotHolds.companyId, companyAId), eq(workerLotHolds.lotId, holdLotId), eq(workerLotHolds.workerId, stcId)));
+    const holdLedgerRows = await db
+      .select()
+      .from(workerEarningsLedger)
+      .where(
+        and(
+          eq(workerEarningsLedger.companyId, companyAId),
+          eq(workerEarningsLedger.lotId, holdLotId),
+          eq(workerEarningsLedger.workerId, stcId)
+        )
+      );
+    assert.ok(lotHoldRow);
+    assert.equal(holdLedgerRows.length, 2);
+    const ledgerHeldSum = holdLedgerRows.reduce((acc, r) => acc.plus(r.heldAmount), new Decimal(0));
+    const expectedCap = Decimal.min(
+      holdLedgerRows.reduce((acc, r) => acc.plus(new Decimal(r.netAmount).minus(r.paidAmount)), new Decimal(0)),
+      Decimal.max(lotHoldRow.perPieceHoldAmount, lotHoldRow.perLotHoldAmount)
+    );
+    assert.equal(new Decimal(lotHoldRow.heldAmount).toFixed(2), expectedCap.toFixed(2));
+    assert.equal(ledgerHeldSum.toFixed(2), new Decimal(lotHoldRow.heldAmount).toFixed(2));
+
+    // FIX 5: Malformed backup JSON returns 422 without wiping Company A; cross-company restore remaps cleanly
+    const badBackup = await api('/backup/restore', {
+      token: 'token_a',
+      companyId: companyAId,
+      method: 'POST',
+      body: { schema_version: 'wrong', tables: { products: 'not-an-array' } },
+    });
+    assert.equal(badBackup.status, 422);
+    assert.equal(badBackup.json.code, 'INVALID_BACKUP_SCHEMA');
+    const lotsAfterBad = await db.select().from(lots).where(eq(lots.companyId, companyAId));
+    assert.ok(lotsAfterBad.length >= 2, 'Malformed restore must not wipe Company A lots');
+
+    const crossExport = await api('/backup/export', { token: 'token_a', companyId: companyAId });
+    assert.equal(crossExport.status, 200);
+    const crossRestore = await api('/backup/restore', {
+      token: 'token_b',
+      companyId: companyBId,
+      method: 'POST',
+      body: crossExport.json,
+    });
+    assert.equal(crossRestore.status, 200);
+    assert.equal(crossRestore.json.restored, true);
+    assert.equal(crossRestore.json.remapped, true);
+    assert.ok(Number(crossRestore.json.remapped_count) > 0);
+
+    const lotsA = await db.select().from(lots).where(eq(lots.companyId, companyAId));
+    const lotsB = await db.select().from(lots).where(eq(lots.companyId, companyBId));
+    const workersB = await db.select().from(workers).where(eq(workers.companyId, companyBId));
+    const productsB = await db.select().from(products).where(eq(products.companyId, companyBId));
+    assert.equal(lotsA.length, lotsAfterBad.length, 'Company A lots must remain untouched');
+    assert.equal(lotsB.length, lotsA.length, 'Company B should receive all restored lots');
+    assert.ok(workersB.length > 0 && productsB.length > 0);
+    const lotAIds = new Set(lotsA.map((l) => l.id));
+    for (const lb of lotsB) {
+      assert.ok(!lotAIds.has(lb.id), `Restored lot ID ${lb.id} must be remapped away from Company A`);
+    }
   });
 });

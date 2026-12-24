@@ -154,17 +154,35 @@ export function ProductionView() {
       setStitcherSplits({});
       return;
     }
-    apiRequest<{ stitchers: LotStitcherRow[] }>(`/lots/${lotId}/stitchers`).then((res) => {
-      const unique = Array.from(new Map(res.stitchers.map((s) => [s.worker_id, s])).values());
-      setLotStitchers(unique);
-      if (unique.length === 1) {
-        setSelectedStitcherId(unique[0].worker_id);
-        setStitcherSplits({});
-      } else {
+
+    let cancelled = false;
+    setLotStitchers([]);
+    setSelectedStitcherId('');
+    setStitcherSplits({});
+
+    apiRequest<{ stitchers: LotStitcherRow[] }>(`/lots/${lotId}/stitchers`)
+      .then((res) => {
+        if (cancelled) return;
+        const unique = Array.from(new Map(res.stitchers.map((s) => [s.worker_id, s])).values());
+        setLotStitchers(unique);
+        if (unique.length === 1) {
+          setSelectedStitcherId(unique[0].worker_id);
+          setStitcherSplits({});
+        } else {
+          setSelectedStitcherId('');
+          setStitcherSplits({});
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setLotStitchers([]);
         setSelectedStitcherId('');
         setStitcherSplits({});
-      }
-    });
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [lotId, stage, lots]);
 
   const distinctStitchers = lotStitchers;

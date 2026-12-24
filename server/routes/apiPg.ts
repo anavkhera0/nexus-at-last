@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import Decimal from 'decimal.js';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { and, asc, desc, eq, ilike, ne, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, inArray, ne, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../../src/db/index.ts';
 import {
@@ -3415,8 +3415,34 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
     const workerId = String(b.worker_id || '');
     const cashPaid = Number(b.cash_paid ?? b.amount ?? 0);
     const advRecovered = Number(b.advance_recovered ?? b.advance_recovery ?? 0);
-    const allowOverride = Boolean(b.allow_recovery_override);
+    const requestedOverride = Boolean(b.allow_recovery_override);
     const selectedEarningIds: string[] = Array.isArray(b.earning_ids) ? b.earning_ids.map(String) : [];
+
+    // Gate advance recovery cap override with Supervisor / Admin / Owner RBAC
+    const memberRole = String(req.activeMembership?.role ?? '').toUpperCase();
+    const isOwner = req.activeCompanyRow?.ownerUserId === req.dbUser?.id || Boolean(req.dbUser?.isInstallationOwner);
+    const permsRecord = req.permissions as Record<string, boolean> | undefined;
+    const hasOverridePerm =
+      isOwner ||
+      memberRole === 'OWNER' ||
+      memberRole === 'ADMIN' ||
+      Boolean(req.permissions?.manualReleaseHolds) ||
+      Boolean(permsRecord?.overrideAdvanceRecoveryCap);
+
+    if (requestedOverride && !hasOverridePerm) {
+      await logSecurityEvent(
+        'RECOVERY_OVERRIDE_DENIED',
+        'DENIED',
+        `User ${req.dbUser?.email} denied advance recovery cap override in company ${cid}`,
+        req.dbUser?.id ?? null,
+        cid
+      );
+      return res.status(403).json({
+        error: 'Supervisor permission required to override advance recovery cap',
+        code: 'RECOVERY_OVERRIDE_FORBIDDEN',
+      });
+    }
+    const allowOverride = requestedOverride && hasOverridePerm;
 
     const outcome = await db.transaction(async (tx) => {
       await tx.execute(sql`SELECT id FROM workers WHERE id = ${workerId} AND company_id = ${cid} FOR UPDATE`);
@@ -3498,6 +3524,27 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
         note: String(b.note || ''),
         allocations: plan.earningAllocations.map((a) => ({ earning_id: a.earning_id, settled: a.settled })),
       });
+
+      if (allowOverride) {
+        await tx.insert(companyAuditLogs).values({
+          id: genId('aud'),
+          companyId: cid,
+          actorUserId: req.dbUser!.id,
+          action: 'PAYMENT_RECOVERY_OVERRIDE',
+          entityType: 'PAYMENT',
+          entityId: payId,
+          details: {
+            worker_id: workerId,
+            override_used: true,
+            override_by_user_id: req.dbUser!.id,
+            max_recovery_cap_pct: Number(comp.maxAdvanceRecoveryPct),
+            max_allowed_recovery: plan.maxAllowedRecovery,
+            advance_recovered: plan.advanceRecovered,
+            cash_paid: plan.cashPaid,
+            gross_settled: plan.grossSettled,
+          },
+        });
+      }
 
       return { status: 201, body: { payment_id: payId, settled: plan.grossSettled, ...plan } };
     });
@@ -3701,14 +3748,173 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
     res.send(JSON.stringify(payload, null, 2));
   }));
 
+  const rowRecordSchema = z.object({ id: z.string().min(1) }).passthrough();
+  const backupPayloadSchema = z.object({
+    schema_version: z.literal('nexus_wlo_pg_v2'),
+    exported_at: z.string().optional(),
+    company_id: z.string().optional(),
+    tables: z.object({
+      sizeGroups: z.array(rowRecordSchema).optional().default([]),
+      productGroups: z.array(rowRecordSchema).optional().default([]),
+      productGroupStageRates: z.array(rowRecordSchema).optional().default([]),
+      productTypes: z.array(rowRecordSchema).optional().default([]),
+      brands: z.array(rowRecordSchema).optional().default([]),
+      products: z.array(rowRecordSchema).optional().default([]),
+      productRates: z.array(rowRecordSchema).optional().default([]),
+      workers: z.array(rowRecordSchema).optional().default([]),
+      reasonMasters: z.array(rowRecordSchema).optional().default([]),
+      defectPenaltyRules: z.array(rowRecordSchema).optional().default([]),
+      holdRuleOverrides: z.array(rowRecordSchema).optional().default([]),
+      lots: z.array(rowRecordSchema).optional().default([]),
+      productionEntries: z.array(rowRecordSchema).optional().default([]),
+      packingSplitEntries: z.array(rowRecordSchema).optional().default([]),
+      packerPieceBalances: z.array(rowRecordSchema).optional().default([]),
+      packerReconciliations: z.array(rowRecordSchema).optional().default([]),
+      alterations: z.array(rowRecordSchema).optional().default([]),
+      defects: z.array(rowRecordSchema).optional().default([]),
+      workerEarningsLedger: z.array(rowRecordSchema).optional().default([]),
+      workerLotHolds: z.array(rowRecordSchema).optional().default([]),
+      workerAdvances: z.array(rowRecordSchema).optional().default([]),
+      workerPayments: z.array(rowRecordSchema).optional().default([]),
+    }),
+  });
+
   const restoreCompanyTables = async (cid: string, payload: Record<string, unknown>) => {
-    if (payload.schema_version !== 'nexus_wlo_pg_v2' || !payload.tables || typeof payload.tables !== 'object') {
-      throw new Error('INVALID_BACKUP_SCHEMA: Expected nexus_wlo_pg_v2 JSON snapshot');
+    const parsedResult = backupPayloadSchema.safeParse(payload);
+    if (!parsedResult.success) {
+      const msg = parsedResult.error.issues.map((i) => `${i.path.join('.') || 'payload'}: ${i.message}`).join('; ');
+      throw new Error(`INVALID_BACKUP_SCHEMA: ${msg}`);
     }
-    const t = payload.tables as Record<string, Array<Record<string, unknown>>>;
-    const revDates = (rows: Array<Record<string, unknown>> = []) =>
+    const parsed = parsedResult.data;
+    const rawTables = parsed.tables;
+
+    const tableEntries = [
+      { key: 'sizeGroups', prefix: 'sg', table: sizeGroups },
+      { key: 'productGroups', prefix: 'pg', table: productGroups },
+      { key: 'productGroupStageRates', prefix: 'pgr', table: productGroupStageRates },
+      { key: 'productTypes', prefix: 'pt', table: productTypes },
+      { key: 'brands', prefix: 'br', table: brands },
+      { key: 'products', prefix: 'prd', table: products },
+      { key: 'productRates', prefix: 'pr', table: productRates },
+      { key: 'workers', prefix: 'wrk', table: workers },
+      { key: 'reasonMasters', prefix: 'rsn', table: reasonMasters },
+      { key: 'defectPenaltyRules', prefix: 'dpr', table: defectPenaltyRules },
+      { key: 'holdRuleOverrides', prefix: 'hov', table: holdRuleOverrides },
+      { key: 'lots', prefix: 'lot', table: lots },
+      { key: 'productionEntries', prefix: 'pe', table: productionEntries },
+      { key: 'packingSplitEntries', prefix: 'pse', table: packingSplitEntries },
+      { key: 'packerPieceBalances', prefix: 'ppb', table: packerPieceBalances },
+      { key: 'packerReconciliations', prefix: 'rec', table: packerReconciliations },
+      { key: 'alterations', prefix: 'alt', table: alterations },
+      { key: 'defects', prefix: 'def', table: defects },
+      { key: 'workerEarningsLedger', prefix: 'wel', table: workerEarningsLedger },
+      { key: 'workerLotHolds', prefix: 'hld', table: workerLotHolds },
+      { key: 'workerAdvances', prefix: 'adv', table: workerAdvances },
+      { key: 'workerPayments', prefix: 'pay', table: workerPayments },
+    ] as const;
+
+    // Detect cross-company restore OR any incoming primary-key collision with another company
+    let needsRemap = Boolean(parsed.company_id && parsed.company_id !== cid);
+    if (!needsRemap) {
+      for (const spec of tableEntries) {
+        const rows = rawTables[spec.key];
+        if (!rows.length) continue;
+        const ids = rows.map((r) => r.id);
+        const existingOther = await db
+          .select({ id: spec.table.id })
+          .from(spec.table)
+          .where(and(inArray(spec.table.id, ids), ne(spec.table.companyId, cid)))
+          .limit(1);
+        if (existingOther.length > 0) {
+          needsRemap = true;
+          break;
+        }
+      }
+    }
+
+    // Build deterministic ID remap table across all tables when restoring into another company
+    const idMap = new Map<string, string>();
+    if (needsRemap) {
+      for (const spec of tableEntries) {
+        for (const row of rawTables[spec.key]) {
+          if (!idMap.has(row.id)) {
+            idMap.set(row.id, genId(spec.prefix));
+          }
+        }
+      }
+    }
+
+    const remapId = (val: unknown): unknown => {
+      if (!needsRemap || typeof val !== 'string' || !val) return val;
+      return idMap.get(val) ?? val;
+    };
+
+    const fkKeys = [
+      'sizeGroupId',
+      'defaultSizeGroupId',
+      'productGroupId',
+      'productTypeId',
+      'brandId',
+      'productId',
+      'workerId',
+      'lotId',
+      'cutterId',
+      'packerId',
+      'stitcherId',
+      'originalStitcherId',
+      'alterationWorkerId',
+      'productionEntryId',
+      'assignmentId',
+      'balanceId',
+      'sourceBalanceId',
+      'defectPenaltyRuleId',
+      'penaltyRuleId',
+      'reasonId',
+    ];
+
+    const prepareRows = (tableKey: string, rows: Array<Record<string, unknown>> = []) =>
       rows.map((r) => {
         const out: Record<string, unknown> = { ...r, companyId: cid };
+        out.id = remapId(out.id);
+
+        if (needsRemap) {
+          for (const fk of fkKeys) {
+            if (fk in out && typeof out[fk] === 'string') {
+              out[fk] = remapId(out[fk]);
+            }
+          }
+          if (tableKey === 'holdRuleOverrides' && out.scopeType !== 'STAGE' && typeof out.scopeId === 'string') {
+            out.scopeId = remapId(out.scopeId);
+          }
+          if (tableKey === 'lots') {
+            if (Array.isArray(out.snapshotRates)) {
+              out.snapshotRates = out.snapshotRates.map((sr) => {
+                if (!sr || typeof sr !== 'object') return sr;
+                const copy = { ...(sr as Record<string, unknown>) };
+                if (typeof copy.worker_id === 'string') copy.worker_id = remapId(copy.worker_id);
+                if (typeof copy.rate_id === 'string') copy.rate_id = remapId(copy.rate_id);
+                return copy;
+              });
+            }
+            if (out.snapshotMeta && typeof out.snapshotMeta === 'object') {
+              const meta = { ...(out.snapshotMeta as Record<string, unknown>) };
+              if (typeof meta.product_group_id === 'string') meta.product_group_id = remapId(meta.product_group_id);
+              out.snapshotMeta = meta;
+            }
+          }
+          if (tableKey === 'workerPayments' && Array.isArray(out.allocations)) {
+            out.allocations = out.allocations.map((al) => {
+              if (!al || typeof al !== 'object') return al;
+              const copy = { ...(al as Record<string, unknown>) };
+              if (typeof copy.earning_id === 'string') copy.earning_id = remapId(copy.earning_id);
+              return copy;
+            });
+          }
+          if (tableKey === 'workerLotHolds') {
+            out.releasedByUserId = null;
+          }
+        }
+
         for (const k of ['createdAt', 'updatedAt', 'completedAt', 'advanceDate', 'paymentDate', 'archivedAt', 'lastAccessedAt']) {
           if (typeof out[k] === 'string') out[k] = new Date(out[k] as string);
         }
@@ -3740,50 +3946,53 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
       await tx.delete(productGroups).where(eq(productGroups.companyId, cid));
       await tx.delete(sizeGroups).where(eq(sizeGroups.companyId, cid));
 
-      if (t.sizeGroups?.length) await tx.insert(sizeGroups).values(revDates(t.sizeGroups) as never);
-      if (t.productGroups?.length) await tx.insert(productGroups).values(revDates(t.productGroups) as never);
-      if (t.productGroupStageRates?.length) await tx.insert(productGroupStageRates).values(revDates(t.productGroupStageRates) as never);
-      if (t.productTypes?.length) await tx.insert(productTypes).values(revDates(t.productTypes) as never);
-      if (t.brands?.length) await tx.insert(brands).values(revDates(t.brands) as never);
-      if (t.products?.length) await tx.insert(products).values(revDates(t.products) as never);
-      if (t.productRates?.length) await tx.insert(productRates).values(revDates(t.productRates) as never);
-      if (t.workers?.length) await tx.insert(workers).values(revDates(t.workers) as never);
-      if (t.reasonMasters?.length) await tx.insert(reasonMasters).values(revDates(t.reasonMasters) as never);
-      if (t.defectPenaltyRules?.length) await tx.insert(defectPenaltyRules).values(revDates(t.defectPenaltyRules) as never);
-      if (t.holdRuleOverrides?.length) await tx.insert(holdRuleOverrides).values(revDates(t.holdRuleOverrides) as never);
-      if (t.lots?.length) await tx.insert(lots).values(revDates(t.lots) as never);
-      if (t.productionEntries?.length) await tx.insert(productionEntries).values(revDates(t.productionEntries) as never);
-      if (t.packingSplitEntries?.length) await tx.insert(packingSplitEntries).values(revDates(t.packingSplitEntries) as never);
-      if (t.packerPieceBalances?.length) await tx.insert(packerPieceBalances).values(revDates(t.packerPieceBalances) as never);
-      if (t.packerReconciliations?.length) await tx.insert(packerReconciliations).values(revDates(t.packerReconciliations) as never);
-      if (t.alterations?.length) await tx.insert(alterations).values(revDates(t.alterations) as never);
-      if (t.defects?.length) await tx.insert(defects).values(revDates(t.defects) as never);
-      if (t.workerEarningsLedger?.length) await tx.insert(workerEarningsLedger).values(revDates(t.workerEarningsLedger) as never);
-      if (t.workerLotHolds?.length) await tx.insert(workerLotHolds).values(revDates(t.workerLotHolds) as never);
-      if (t.workerAdvances?.length) await tx.insert(workerAdvances).values(revDates(t.workerAdvances) as never);
-      if (t.workerPayments?.length) await tx.insert(workerPayments).values(revDates(t.workerPayments) as never);
+      if (rawTables.sizeGroups.length) await tx.insert(sizeGroups).values(prepareRows('sizeGroups', rawTables.sizeGroups) as never);
+      if (rawTables.productGroups.length) await tx.insert(productGroups).values(prepareRows('productGroups', rawTables.productGroups) as never);
+      if (rawTables.productGroupStageRates.length) await tx.insert(productGroupStageRates).values(prepareRows('productGroupStageRates', rawTables.productGroupStageRates) as never);
+      if (rawTables.productTypes.length) await tx.insert(productTypes).values(prepareRows('productTypes', rawTables.productTypes) as never);
+      if (rawTables.brands.length) await tx.insert(brands).values(prepareRows('brands', rawTables.brands) as never);
+      if (rawTables.products.length) await tx.insert(products).values(prepareRows('products', rawTables.products) as never);
+      if (rawTables.productRates.length) await tx.insert(productRates).values(prepareRows('productRates', rawTables.productRates) as never);
+      if (rawTables.workers.length) await tx.insert(workers).values(prepareRows('workers', rawTables.workers) as never);
+      if (rawTables.reasonMasters.length) await tx.insert(reasonMasters).values(prepareRows('reasonMasters', rawTables.reasonMasters) as never);
+      if (rawTables.defectPenaltyRules.length) await tx.insert(defectPenaltyRules).values(prepareRows('defectPenaltyRules', rawTables.defectPenaltyRules) as never);
+      if (rawTables.holdRuleOverrides.length) await tx.insert(holdRuleOverrides).values(prepareRows('holdRuleOverrides', rawTables.holdRuleOverrides) as never);
+      if (rawTables.lots.length) await tx.insert(lots).values(prepareRows('lots', rawTables.lots) as never);
+      if (rawTables.productionEntries.length) await tx.insert(productionEntries).values(prepareRows('productionEntries', rawTables.productionEntries) as never);
+      if (rawTables.packingSplitEntries.length) await tx.insert(packingSplitEntries).values(prepareRows('packingSplitEntries', rawTables.packingSplitEntries) as never);
+      if (rawTables.packerPieceBalances.length) await tx.insert(packerPieceBalances).values(prepareRows('packerPieceBalances', rawTables.packerPieceBalances) as never);
+      if (rawTables.packerReconciliations.length) await tx.insert(packerReconciliations).values(prepareRows('packerReconciliations', rawTables.packerReconciliations) as never);
+      if (rawTables.alterations.length) await tx.insert(alterations).values(prepareRows('alterations', rawTables.alterations) as never);
+      if (rawTables.defects.length) await tx.insert(defects).values(prepareRows('defects', rawTables.defects) as never);
+      if (rawTables.workerEarningsLedger.length) await tx.insert(workerEarningsLedger).values(prepareRows('workerEarningsLedger', rawTables.workerEarningsLedger) as never);
+      if (rawTables.workerLotHolds.length) await tx.insert(workerLotHolds).values(prepareRows('workerLotHolds', rawTables.workerLotHolds) as never);
+      if (rawTables.workerAdvances.length) await tx.insert(workerAdvances).values(prepareRows('workerAdvances', rawTables.workerAdvances) as never);
+      if (rawTables.workerPayments.length) await tx.insert(workerPayments).values(prepareRows('workerPayments', rawTables.workerPayments) as never);
     });
+
+    return { remapped: needsRemap, remapped_count: idMap.size };
   };
 
   router.post('/backups/:backupId/restore', requireAuth, attachDbUser, requireCompany, requirePerm('manageBackups'), asyncRoute(async (req, res) => {
     const cid = req.activeCompanyId!;
     const [bak] = await db.select().from(backupRecords).where(and(eq(backupRecords.companyId, cid), eq(backupRecords.id, req.params.backupId)));
     if (!bak) return res.status(404).json({ error: 'Backup record not found' });
-    await restoreCompanyTables(cid, bak.payloadJson);
-    await logAudit(cid, req.dbUser!.id, 'RESTORE_BACKUP', 'BACKUP', bak.id, { filename: bak.filename });
-    res.json({ restored: true });
+    const meta = await restoreCompanyTables(cid, bak.payloadJson);
+    await logAudit(cid, req.dbUser!.id, 'RESTORE_BACKUP', 'BACKUP', bak.id, { filename: bak.filename, ...meta });
+    res.json({ restored: true, ...meta });
   }));
 
   router.post('/backup/restore', requireAuth, attachDbUser, requireCompany, requirePerm('manageBackups'), asyncRoute(async (req, res) => {
     const cid = req.activeCompanyId!;
-    const payload = req.body as Record<string, unknown>;
+    const payload = (req.body ?? {}) as Record<string, unknown>;
+    let meta: { remapped: boolean; remapped_count: number };
     try {
-      await restoreCompanyTables(cid, payload);
+      meta = await restoreCompanyTables(cid, payload);
     } catch (err) {
-      return res.status(422).json({ error: err instanceof Error ? err.message : 'Invalid backup JSON' });
+      return res.status(422).json({ error: err instanceof Error ? err.message : 'Invalid backup JSON', code: 'INVALID_BACKUP_SCHEMA' });
     }
-    await logAudit(cid, req.dbUser!.id, 'RESTORE_JSON_BACKUP', 'BACKUP', cid, { exported_at: payload.exported_at });
-    res.json({ restored: true });
+    await logAudit(cid, req.dbUser!.id, 'RESTORE_JSON_BACKUP', 'BACKUP', cid, { exported_at: payload.exported_at, ...meta });
+    res.json({ restored: true, ...meta });
   }));
 
   // Global error handler
