@@ -69,6 +69,7 @@ import {
 } from '../../src/lib/wlo/reports.ts';
 import { seedInitialCloudSqlIfEmpty } from '../../src/lib/wlo/seed.ts';
 import { SettlementValidationError, planWorkerPaymentSettlement } from '../../src/lib/wlo/settlement.ts';
+import { isOfflineMode } from '../config.ts';
 import { createRequireAuth, type AuthRequest, type TokenVerifier } from '../../src/middleware/auth.ts';
 import type { CompanyPermissions, CompanyRole, ProductionStage, ProductWorkflow, RateBasis, RatePricingMode, WorkerCategory } from '../../src/types.ts';
 
@@ -219,7 +220,13 @@ export function createPgApiRouter(options: PgRouterOptions = {}): express.Router
   const requireAuth = createRequireAuth(options.verifyToken);
 
   router.get('/health', (_req, res) => {
-    res.json({ ok: true, engine: 'Nexus WLO Cloud SQL + Firebase', timestamp: new Date().toISOString() });
+    const offline = isOfflineMode();
+    res.json({
+      ok: true,
+      offline,
+      engine: offline ? 'Nexus WLO Offline (PGlite + Local Operator)' : 'Nexus WLO Cloud SQL + Firebase',
+      timestamp: new Date().toISOString(),
+    });
   });
 
   // Strict scope lock: reject stripped legacy ERP modules with 404

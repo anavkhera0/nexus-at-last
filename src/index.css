@@ -18,7 +18,7 @@ html[data-theme="dark"] {
   --border-subtle: #1e242e;
   --text-primary: #e6edf3;
   --text-secondary: #9aa5b4;
-  --text-muted: #6b7685;
+  --text-muted: #8b97a8;
   --accent: #3b82f6;
   --accent-strong: #2563eb;
   --accent-hover: #1d4ed8;
@@ -48,7 +48,7 @@ html[data-theme="light"] {
   --border-subtle: #e8edf2;
   --text-primary: #0f172a;
   --text-secondary: #475569;
-  --text-muted: #64748b;
+  --text-muted: #475569;
   --accent: #2563eb;
   --accent-strong: #1d4ed8;
   --accent-hover: #1e40af;
@@ -82,6 +82,15 @@ html[data-theme="light"] {
 
   input, select, textarea {
     color-scheme: inherit;
+  }
+
+  button:not(:disabled), [role="button"]:not([aria-disabled="true"]), a[href] {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 }
 

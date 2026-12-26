@@ -1,7 +1,7 @@
 import path from 'node:path';
 import fs from 'node:fs';
 
-export const APP_ROOT = process.cwd();
+export const APP_ROOT = process.env.NEXUS_APP_ROOT?.trim() || process.cwd();
 
 export function getDataDir(): string {
   const configured = process.env.NEXUS_DATA_DIR?.trim();
@@ -41,3 +41,16 @@ export function resolveSafeCompanyDbPath(databaseReference: string, dataDir = ge
 }
 
 export const PORT = Number(process.env.PORT || 3000);
+
+export function isOfflineMode(): boolean {
+  return (
+    process.argv.includes('--offline') ||
+    process.env.NEXUS_OFFLINE === '1' ||
+    process.env.NEXUS_OFFLINE === 'true'
+  );
+}
+
+export function getOfflinePgDir(dataDir = getDataDir()): string {
+  return path.join(dataDir, 'offline-pg');
+}
+

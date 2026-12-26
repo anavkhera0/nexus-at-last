@@ -1,0 +1,63 @@
+appId: com.nexus.wlo
+productName: Nexus WLO
+copyright: Copyright © 2026 Nexus WLO
+
+asar: false
+
+directories:
+  output: release
+  buildResources: desktop
+
+files:
+  - "dist/**/*"
+  - "desktop/**/*"
+  - "node_modules/**/*"
+  - "!node_modules/.cache/**"
+  - "!node_modules/electron/**"
+  - "!node_modules/electron-builder/**"
+  - "!node_modules/typescript/**"
+  - "!node_modules/vite/**"
+  - "package.json"
+  - "firebase-applet-config.json"
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  icon: desktop/icon.png
+  artifactName: "Nexus-WLO-${version}-win-${arch}-${target}.${ext}"
+  requestedExecutionLevel: asInvoker
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  installationDirectory: "NexusWLO"
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: "Nexus WLO"
+  uninstallDisplayName: "Nexus Workforce & Lot Operations"
+  runAfterFinish: true
+
+mac:
+  target:
+    - target: dmg
+      arch:
+        - x64
+        - arm64
+  icon: desktop/icon.png
+  category: public.app-category.business
+
+linux:
+  target:
+    - target: AppImage
+      arch:
+        - x64
+  icon: desktop/icon.png
+  category: Office
+
+publish: null

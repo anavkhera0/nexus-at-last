@@ -86,6 +86,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     forceRefreshWorkspace,
     setWizardOpen,
     signOutUser,
+    isOfflineMode,
   } = useNexusStore();
   const { effectiveTheme, toggleTheme } = useTheme();
   const activeCompanyId = session?.active_company?.company_id ?? null;
@@ -366,6 +367,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <rect x="13" y="13" width="9" height="9" rx="1.5" fill="#60a5fa" />
           </svg>
           <span className="text-sm font-semibold tracking-tight text-[#e6edf3] whitespace-nowrap">Nexus WLO</span>
+          {isOfflineMode && (
+            <span className="px-1.5 py-0.5 text-[10px] font-mono font-medium rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+              OFFLINE
+            </span>
+          )}
         </div>
         <button
           type="button"

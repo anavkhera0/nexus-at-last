@@ -5,6 +5,7 @@ import {
   isCacheableGetPath,
 } from './apiCache';
 
+export const OFFLINE_LOCAL_TOKEN = 'offline-local-token';
 let inMemorySessionToken: string | null = null;
 const apiCache = new CompanyScopedApiCache({ freshMs: 20_000, staleMs: 180_000, maxEntries: 140 });
 
@@ -70,6 +71,9 @@ export class ApiError extends Error {
 }
 
 async function resolveBearerToken(forceRefresh = false): Promise<string | null> {
+  if (inMemorySessionToken === OFFLINE_LOCAL_TOKEN) {
+    return OFFLINE_LOCAL_TOKEN;
+  }
   await auth.authStateReady();
   const user = auth.currentUser;
   if (user) {

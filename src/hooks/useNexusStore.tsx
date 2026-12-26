@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { apiRequest, invalidateApiCache, prefetchWorkspaceData, setActiveCacheCompany, setSessionToken } from '../lib/api';
+import { OFFLINE_LOCAL_TOKEN, apiRequest, invalidateApiCache, prefetchWorkspaceData, setActiveCacheCompany, setSessionToken } from '../lib/api';
 import { auth, logOut, onIdTokenChanged, signInWithGoogle, type User } from '../lib/firebase';
 import type { AppNavView, AuthorizedCompany, NexusSessionContext, ProductionStage } from '../types';
 
@@ -36,6 +36,8 @@ interface PendingSwitch {
 
 interface NexusStoreValue {
   firebaseUser: User | null;
+  isOfflineMode: boolean;
+  isOfflineSignedIn: boolean;
   authReady: boolean;
   signingIn: boolean;
   signIn: () => Promise<void>;
@@ -72,6 +74,8 @@ const NexusContext = createContext<NexusStoreValue | null>(null);
 
 export function NexusProvider({ children }: { children: React.ReactNode }) {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [isOfflineMode, setIsOfflineMode] = useState(false);
+  const [isOfflineSignedIn, setIsOfflineSignedIn] = useState(false);
   const [authReady, setAuthReady] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
 
@@ -87,6 +91,7 @@ export function NexusProvider({ children }: { children: React.ReactNode }) {
   const [wizardOpen, setWizardOpen] = useState(false);
   const [archivedModalOpen, setArchivedModalOpen] = useState(false);
   const activeUidRef = useRef<string | null>(null);
+  const offlineModeRef = useRef(false);
 
   const navigateTo = useCallback((target: Omit<NavigationTarget, 'nonce'>) => {
     setNavigationTarget({ ...target, nonce: Date.now() + Math.random() });
@@ -120,7 +125,8 @@ export function NexusProvider({ children }: { children: React.ReactNode }) {
   }, [hasUnsavedChanges]);
 
   const reconnectSession = useCallback(async () => {
-    if (!auth.currentUser) {
+    const useOffline = offlineModeRef.current;
+    if (!useOffline && !auth.currentUser) {
       setSessionToken(null);
       setSession(null);
       setLoading(false);
@@ -129,8 +135,12 @@ export function NexusProvider({ children }: { children: React.ReactNode }) {
     setLoading(true);
     setConnectionError(null);
     try {
-      const idToken = await auth.currentUser.getIdToken();
-      setSessionToken(idToken);
+      if (useOffline) {
+        setSessionToken(OFFLINE_LOCAL_TOKEN);
+      } else {
+        const idToken = await auth.currentUser!.getIdToken();
+        setSessionToken(idToken);
+      }
       const data = await apiRequest<{ token: string; session: NexusSessionContext }>('/session/connect', {
         method: 'POST',
         body: {},
@@ -151,37 +161,68 @@ export function NexusProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    const unsub = onIdTokenChanged(auth, (user) => {
-      setFirebaseUser(user);
-      setAuthReady(true);
-      if (user) {
-        if (activeUidRef.current === user.uid) {
-          // Routine hourly ID token refresh for same user — keep UI & open forms intact.
-          void user.getIdToken().then((fresh) => {
-            setSessionToken(fresh);
-          }).catch(() => {
-            // Will retry on next API call via resolveBearerToken(true)
-          });
+    let cancelled = false;
+    let unsubAuth: (() => void) | null = null;
+
+    const initAuth = async () => {
+      try {
+        const healthRes = await fetch('/api/v1/health');
+        const health = (await healthRes.json().catch(() => ({}))) as { offline?: boolean };
+        if (!cancelled && health.offline) {
+          offlineModeRef.current = true;
+          setIsOfflineMode(true);
+          setIsOfflineSignedIn(true);
+          setAuthReady(true);
+          void reconnectSession();
           return;
         }
-        activeUidRef.current = user.uid;
-        void reconnectSession();
-      } else {
-        activeUidRef.current = null;
-        setActiveCacheCompany(null);
-        setSessionToken(null);
-        setSession(null);
-        setConnectionError(null);
-        setLoading(false);
+      } catch {
+        // Fall through to standard Firebase auth when health probe is unavailable
       }
-    });
-    return unsub;
+
+      if (cancelled) return;
+      unsubAuth = onIdTokenChanged(auth, (user) => {
+        setFirebaseUser(user);
+        setAuthReady(true);
+        if (user) {
+          if (activeUidRef.current === user.uid) {
+            // Routine hourly ID token refresh for same user — keep UI & open forms intact.
+            void user.getIdToken().then((fresh) => {
+              setSessionToken(fresh);
+            }).catch(() => {
+              // Will retry on next API call via resolveBearerToken(true)
+            });
+            return;
+          }
+          activeUidRef.current = user.uid;
+          void reconnectSession();
+        } else {
+          activeUidRef.current = null;
+          setActiveCacheCompany(null);
+          setSessionToken(null);
+          setSession(null);
+          setConnectionError(null);
+          setLoading(false);
+        }
+      });
+    };
+
+    void initAuth();
+    return () => {
+      cancelled = true;
+      unsubAuth?.();
+    };
   }, [reconnectSession]);
 
   const signIn = useCallback(async () => {
     setSigningIn(true);
     setConnectionError(null);
     try {
+      if (offlineModeRef.current) {
+        setIsOfflineSignedIn(true);
+        await reconnectSession();
+        return;
+      }
       await signInWithGoogle();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Google sign-in failed';
@@ -190,10 +231,14 @@ export function NexusProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setSigningIn(false);
     }
-  }, [notify]);
+  }, [notify, reconnectSession]);
 
   const signOutUser = useCallback(async () => {
-    await logOut();
+    if (offlineModeRef.current) {
+      setIsOfflineSignedIn(false);
+    } else {
+      await logOut();
+    }
     setActiveCacheCompany(null);
     setSessionToken(null);
     setSession(null);
@@ -282,6 +327,8 @@ export function NexusProvider({ children }: { children: React.ReactNode }) {
   const contextValue = useMemo<NexusStoreValue>(
     () => ({
       firebaseUser,
+      isOfflineMode,
+      isOfflineSignedIn,
       authReady,
       signingIn,
       signIn,
@@ -315,6 +362,8 @@ export function NexusProvider({ children }: { children: React.ReactNode }) {
     }),
     [
       firebaseUser,
+      isOfflineMode,
+      isOfflineSignedIn,
       authReady,
       signingIn,
       signIn,

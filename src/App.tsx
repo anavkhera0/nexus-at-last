@@ -15,6 +15,8 @@ import { SettingsView } from './components/views/SettingsView';
 function NexusWorkspace() {
   const {
     firebaseUser,
+    isOfflineMode,
+    isOfflineSignedIn,
     authReady,
     signingIn,
     signIn,
@@ -26,16 +28,18 @@ function NexusWorkspace() {
     reconnectSession,
   } = useNexusStore();
 
-  if (!authReady || (firebaseUser && loading)) {
+  const isAuthenticated = Boolean(firebaseUser || isOfflineSignedIn);
+
+  if (!authReady || (isAuthenticated && loading)) {
     return (
       <div className="h-screen flex flex-col items-center justify-center bg-[#0e1116] text-[#9aa5b4] text-xs gap-3">
         <div className="w-5 h-5 border-2 border-[#262d38] border-t-[#3b82f6] rounded-full animate-spin" />
-        <p>Connecting to Nexus WLO workspace...</p>
+        <p>{isOfflineMode ? 'Starting offline Nexus WLO workspace...' : 'Connecting to Nexus WLO workspace...'}</p>
       </div>
     );
   }
 
-  if (!firebaseUser) {
+  if (!isAuthenticated) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[#0e1116] p-6">
         <div className="max-w-md w-full p-7 bg-[#151921] border border-[#262d38] rounded-lg space-y-5 shadow-2xl">
@@ -53,7 +57,9 @@ function NexusWorkspace() {
           </div>
 
           <p className="text-xs text-[#9aa5b4] leading-relaxed">
-            Sign in with your Google workspace account to access isolated multi-company production lots, worker wage ledgers, financial holds, and operational reports.
+            {isOfflineMode
+              ? 'Offline Local Mode is active. Data persists locally on this machine using embedded PGlite with zero internet or cloud sign-in required.'
+              : 'Sign in with your Google workspace account to access isolated multi-company production lots, worker wage ledgers, financial holds, and operational reports.'}
           </p>
 
           {connectionError && (
@@ -66,9 +72,15 @@ function NexusWorkspace() {
             type="button"
             disabled={signingIn}
             onClick={() => void signIn()}
-            className="w-full h-10 px-4 text-xs font-medium text-white bg-[#2563eb] hover:bg-[#1d4ed8] disabled:opacity-60 rounded-md flex items-center justify-center gap-2 transition-colors"
+            className="w-full h-10 px-4 text-xs font-medium text-white bg-[#2563eb] hover:bg-[#1d4ed8] disabled:opacity-60 rounded-md flex items-center justify-center gap-2 transition-colors cursor-pointer"
           >
-            {signingIn ? 'Signing in with Google...' : 'Sign in with Google'}
+            {isOfflineMode
+              ? signingIn
+                ? 'Opening Offline Workspace...'
+                : 'Enter Offline Workspace'
+              : signingIn
+                ? 'Signing in with Google...'
+                : 'Sign in with Google'}
           </button>
         </div>
       </div>
